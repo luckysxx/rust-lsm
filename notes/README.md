@@ -128,6 +128,17 @@ db/
 | L14 | [WAL](14-wal.md) | 已有正文 | 持久化的四级与同步策略、混用时的前缀保证、WAL 与 memtable 的一一对应与两条不变量、高水位作废、编号取两者中较大的、重放、真实进程崩溃的测试 | 第二周第 6 章 |
 | L15 | [写批次与校验和](15-write-batch-and-checksums.md) | 已有正文 | 崩溃原子与可见原子、一批是 WAL 的一条记录（旧格式兼容）、跳表没有批次写、group commit 的三种结构与"只合并 fsync"、条件变量与锁的粒度、SST 格式版本 2 的校验和、恢复模式的取舍 | 第二周第 7 章 |
 
+## 多 region
+
+本项目自己加的一组，不在 mini-lsm 中，放在 L15 与 MVCC 之间（2026-10-26 定）。一个引擎管多个 region，每个 region 一个独立的 LSM（GreptimeDB mito2 的做法），为以后的分布式组装准备可以整块挪动的单位。原理见知识库笔记《分片与 region》。
+
+| 编号 | 笔记 | 状态 | 主要范围 | mini-lsm |
+| --- | --- | --- | --- | --- |
+| R01 | [多 region 的引擎：路由与 region 表](r01-multi-region-engine.md) | 已有正文 | 为什么每个 region 一个 LSM；region 记录与元数据库（另一个 `Db`）、与目录的先后、`BTreeMap` 查找、版本号与范围检查、三类错误、跨 region 的写批次（服务端拒绝、客户端拆开）、服务端分批扫描与客户端扫描器、路由层的缓存与重试、放在 engine 之上的新 crate；TiKV 与 GreptimeDB 对照 | 无对应章节 |
+| R02 | [多个 region 共享资源](r02-shared-resources.md) | 未教学 | 共享块缓存、固定线程与引擎级并发上限（对照 GreptimeDB #9932）、全局 memtable 内存上限 | 无对应章节 |
+| R03 | [region 分裂](r03-region-split.md) | 未教学 | 只改元数据、共享父 region 的 SST、按范围过滤、版本号、分裂到一半崩溃 | 无对应章节 |
+| R04 | [并发模型：线程池、worker 与异步 Rust](r04-concurrency-model.md) | 未教学 | R01～R03 之后的优化：可关闭的线程池与优先级、按 region 映射的 worker 与攒批、异步运行时与阻塞任务、异步限流；用基准比较改动前后 | 无对应章节 |
+
 ## MVCC
 
 | 编号 | 笔记 | 状态 | 主要范围 | mini-lsm |
