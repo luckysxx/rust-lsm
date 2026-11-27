@@ -77,6 +77,7 @@ use lsm::db::Db;
 use lsm::error::{Error as EngineError, Result as EngineResult};
 use lsm::iterators::StorageIterator;
 use lsm::lsm_storage::{LsmStorageOptions, WriteBatchRecord, WriteOptions};
+use lsm::stats::StatsSnapshot;
 
 use crate::error::{Error, Result};
 use crate::meta::{FIRST_REGION_ID, MetaEdit, MetaSnapshot, MetaStore};
@@ -242,6 +243,51 @@ impl Region {
         self.db.delete(key)?;
         Ok(())
     }
+
+    /// 这个 region 此刻的资源占用与计数器，给基准与排查问题时看。不检查版本号。
+    ///
+    /// 各项分别从引擎读出，不是同一时刻的快照：后台在 flush 或合并时，几项之间可能对不上。
+    // TODO: 需要一致的引擎状态时（例如定时上报），在 engine 加一个一次读出的方法
+    // （如 `Db::usage`），状态里的几项从同一次快照算出。
+    pub fn usage(&self) -> RegionUsage {
+        let (block_cache_blocks, block_cache_bytes) = self.db.block_cache_usage();
+        RegionUsage {
+            meta: self.meta(),
+            memtable_bytes: self.db.memtable_bytes(),
+            imm_memtables: self.db.imm_memtable_count(),
+            l0_ssts: self.db.l0_sstable_count(),
+            level_ssts: self.db.level_sstable_counts(),
+            has_pending_compaction: self.db.has_pending_compaction(),
+            block_cache_blocks,
+            block_cache_bytes,
+            stats: self.db.stats(),
+        }
+    }
+}
+
+/// 一个 region 某一时刻的资源占用与计数器，由 [`Region::usage`] 读出。
+///
+/// R02 要把各 region 独占的资源改成共享，这些数字用来对比改动前后。
+#[derive(Debug, Clone)]
+pub struct RegionUsage {
+    /// 读出时 region 的记录。
+    pub meta: RegionMeta,
+    /// 可写的与冻结的 memtable 一共多少字节，见 `Db::memtable_bytes`。
+    pub memtable_bytes: usize,
+    /// 还没有写成 SST 的冻结的 memtable 有几张。
+    pub imm_memtables: usize,
+    /// L0 有几个 SST。
+    pub l0_ssts: usize,
+    /// L1 往下各层（tiered 时是各个 tier）的 SST 个数，第 0 项是 L1。
+    pub level_ssts: Vec<usize>,
+    /// 后台还有没有要做的合并，见 `Db::has_pending_compaction`。
+    pub has_pending_compaction: bool,
+    /// 这个 region 的块缓存里有几个块。
+    pub block_cache_blocks: u64,
+    /// 这个 region 的块缓存里的块一共多少字节。
+    pub block_cache_bytes: u64,
+    /// 引擎计数器的当前值。
+    pub stats: StatsSnapshot,
 }
 
 /// 检查一个单 key 的请求能不能在 `meta` 这个 region 上做：先比版本号，再看 key 在不在
@@ -367,6 +413,19 @@ impl Store {
     /// 全部状态正常的 region 的 ID，从小到大。
     pub fn region_ids(&self) -> Vec<RegionId> {
         self.table().region_ids()
+    }
+
+    /// 全部状态正常的 region 各自的资源占用，按 region ID 从小到大。见 [`Region::usage`]。
+    ///
+    /// 元数据库不算在内：它的写入不是用户的数据。
+    pub fn region_usages(&self) -> Vec<RegionUsage> {
+        let mut usages = Vec::new();
+        let table = self.table.read().unwrap();
+        for region in table.regions() {
+            usages.push(region.usage());
+        }
+        usages.sort_unstable_by_key(|usage| usage.meta.id);
+        usages
     }
 
     /// 带检查地读一个 key：按 `ctx.region_id` 找到 region，再交给 [`Region::get`]。
@@ -1212,6 +1271,30 @@ mod tests {
         let zebra = store.get(&ctx(2, 1), b"zebra").unwrap();
         assert_eq!(apple.as_deref(), Some(&b"red"[..]));
         assert_eq!(zebra.as_deref(), Some(&b"stripes"[..]));
+    }
+
+    // ---- 资源占用 ----
+
+    // 每个 region 一份占用，按 ID 排好；写进哪个 region，哪个 region 的计数器与 memtable 就涨。
+    #[test]
+    fn region_usages_follow_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), test_options(&[b"m"])).unwrap();
+        store.put(&ctx(1, 1), b"a", b"1").unwrap();
+        store.put(&ctx(1, 1), b"b", b"22").unwrap();
+
+        let usages = store.region_usages();
+
+        let ids: Vec<u64> = usages.iter().map(|usage| usage.meta.id.0).collect();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(usages[0].memtable_bytes, 2 + 3);
+        assert_eq!(usages[0].stats.user_bytes_written, 2 + 3);
+        assert_eq!(usages[1].memtable_bytes, 0);
+        assert_eq!(usages[1].stats, StatsSnapshot::default());
+        assert_eq!(usages[0].imm_memtables, 0);
+        assert_eq!(usages[0].l0_ssts, 0);
+        assert_eq!(usages[0].level_ssts, [0]);
+        assert!(!usages[0].has_pending_compaction);
     }
 
     // ---- 写批次 ----

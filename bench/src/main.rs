@@ -13,7 +13,9 @@ use lsm::compaction::leveled::LeveledOptions;
 use lsm::compaction::simple_leveled::SimpleLeveledOptions;
 use lsm::compaction::tiered::TieredOptions;
 use runner::{Config, WorkloadResult, run_workload};
-use target::{EngineConfig, KvTarget, TARGET_NAMES, create_target, join_counts};
+use target::{
+    Budget, EngineConfig, KvTarget, StoreLayout, TARGET_NAMES, create_target, join_counts,
+};
 use workload::{KEY_SIZE, MAX_KEYS, Workload};
 
 const USAGE: &str = "\
@@ -45,13 +47,19 @@ const USAGE: &str = "\
   --max-merge-width N  tiered 策略下，减少段数时最多合并几个 tier；0 表示不限（默认 0）
   --wal MODE         被测对象为 engine 时的 WAL：off（不写 WAL）、on（每次写入追加到 WAL，
                      不同步）、sync（每次写入追加并同步，返回时已落盘）（默认 off）
+  --regions N        被测对象为 store 时，按 key 均匀切成几个 region（默认 1）
+  --budget MODE      被测对象为 store 时，memtable 上限与块缓存怎样分给各 region：
+                     per-region（每个 region 一整份，总量随 region 数涨）、
+                     split（整份按 region 数平分，总量与单个引擎相同）（默认 per-region）
   --help             显示本说明
 
 负载：fillseq（按顺序写）、fillrandom、overwrite、readrandom、readmissing、seekrandom（范围扫描）、
 compact（把磁盘上的全部 SST 合并成一层，只做一次；不在默认列表里）。
 每段负载计时结束后，等引擎把冻结的表全部写成文件、后台合并做完，再开始下一段；
 等待的时间单独列出，不计入吞吐。
-被测对象：btreemap（互斥锁加 BTreeMap）、memtable（引擎的单张 memtable）、engine（引擎层）。
+被测对象：btreemap（互斥锁加 BTreeMap）、memtable（引擎的单张 memtable）、engine（引擎层）、
+store（多个 region，每个一个引擎，操作经过路由层；不支持 compact 负载）。
+engine 的选项对 store 的每个 region 同样适用。
 读负载读的是前面的写负载留下的数据，所以要把 fillrandom 排在前面。";
 
 struct Args {
@@ -76,6 +84,10 @@ struct Args {
     base_level_mb: usize,
     /// `off`、`on` 或 `sync`。
     wal: String,
+    /// 被测对象为 store 时切成几个 region。
+    regions: u64,
+    /// 被测对象为 store 时资源怎样分。
+    budget: Budget,
 }
 
 impl Args {
@@ -110,6 +122,15 @@ impl Args {
                 self.base_level_megabytes()
             ),
             _ => "--compaction none".to_string(),
+        }
+    }
+
+    /// 被测对象为 store 时怎样切、资源怎样分。
+    fn store_layout(&self) -> StoreLayout {
+        StoreLayout {
+            regions: self.regions,
+            budget: self.budget,
+            num_keys: self.config.num,
         }
     }
 
@@ -174,6 +195,8 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
     let mut level_multiplier = 10;
     let mut base_level_mb = 0;
     let mut wal = "off".to_string();
+    let mut regions = 1;
+    let mut budget = Budget::PerRegion;
 
     let mut index = 0;
     while index < raw.len() {
@@ -210,6 +233,11 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
             "--level-multiplier" => level_multiplier = parse_number(flag, value)?,
             "--base-level-mb" => base_level_mb = parse_number(flag, value)? as usize,
             "--wal" => wal = value.clone(),
+            "--regions" => regions = parse_number(flag, value)?,
+            "--budget" => {
+                budget = Budget::parse(value)
+                    .ok_or_else(|| format!("--budget 应当是 per-region 或 split，实际是 {value}"))?
+            }
             _ => return Err(format!("不认识的选项：{flag}")),
         }
         index += 2;
@@ -260,6 +288,12 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
     if !["off", "on", "sync"].contains(&wal.as_str()) {
         return Err(format!("--wal 应当是 off、on 或 sync，实际是 {wal}"));
     }
+    if regions == 0 || regions > config.num {
+        return Err("--regions 必须至少为 1，且不超过 --num".to_string());
+    }
+    if target == "store" && workloads.contains(&Workload::Compact) {
+        return Err("被测对象 store 不支持 compact 负载".to_string());
+    }
     Ok(Some(Args {
         config,
         workloads,
@@ -278,6 +312,8 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
         level_multiplier,
         base_level_mb,
         wal,
+        regions,
+        budget,
     }))
 }
 
@@ -310,8 +346,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let target =
-        create_target(&args.target, &args.engine_config()).expect("名字在解析参数时已经检查过");
+    let target = create_target(&args.target, &args.engine_config(), &args.store_layout())
+        .expect("名字在解析参数时已经检查过");
 
     let mut results = Vec::new();
     for workload in &args.workloads {
@@ -344,8 +380,10 @@ fn print_report(target: &dyn KvTarget, args: &Args, results: &[WorkloadResult]) 
         println!("- 被测对象说明：{details}");
     }
     println!(
-        "- 参数：`--target {} --threads {} --batch-size {} --num {} --value-size {} --seed {} --scan-length {} --memtable-mb {} --block-cache-mb {} --max-levels {} {} --wal {} --workloads {}`",
+        "- 参数：`--target {} --regions {} --budget {} --threads {} --batch-size {} --num {} --value-size {} --seed {} --scan-length {} --memtable-mb {} --block-cache-mb {} --max-levels {} {} --wal {} --workloads {}`",
         args.target,
+        args.regions,
+        args.budget.name(),
         config.threads,
         config.batch_size,
         config.num,
@@ -512,6 +550,41 @@ mod tests {
         assert_eq!(args.workloads, Workload::DEFAULT.to_vec());
         assert_eq!(args.wal, "off");
         assert!(!args.engine_config().enable_wal);
+        assert_eq!(args.store_layout(), StoreLayout::single(1_000_000));
+    }
+
+    // --regions 与 --budget 决定 store 怎样切、资源怎样分；切分按 --num 个 key 算。
+    #[test]
+    fn store_flags() {
+        let args = parse_args(&strings(&[
+            "--target",
+            "store",
+            "--regions",
+            "16",
+            "--budget",
+            "split",
+            "--num",
+            "5000",
+        ]))
+        .unwrap()
+        .unwrap();
+
+        let expected = StoreLayout {
+            regions: 16,
+            budget: Budget::Split,
+            num_keys: 5000,
+        };
+        assert_eq!(args.store_layout(), expected);
+    }
+
+    // region 数为 0 或比 key 多、不认识的预算、store 配 compact 负载，都是错误。
+    #[test]
+    fn bad_store_arguments_are_rejected() {
+        assert!(parse_args(&strings(&["--regions", "0"])).is_err());
+        assert!(parse_args(&strings(&["--num", "10", "--regions", "11"])).is_err());
+        assert!(parse_args(&strings(&["--budget", "half"])).is_err());
+        let store_compact = strings(&["--target", "store", "--workloads", "fillrandom,compact"]);
+        assert!(parse_args(&store_compact).is_err());
     }
 
     // --wal 的三种取值分别对应不写 WAL、写不同步、写并同步；其他取值是错误。

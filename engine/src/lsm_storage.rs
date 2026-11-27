@@ -257,6 +257,19 @@ impl LsmStorage {
         })
     }
 
+    /// 可写的与冻结的 memtable 一共占了多少字节：各表 `approximate_size` 之和。
+    ///
+    /// 只数写进去的 key 与 value，不含跳表节点等额外开销，所以比真实占用的内存小。
+    pub fn memtable_bytes(&self) -> usize {
+        let snapshot = self.snapshot();
+        let frozen_bytes: usize = snapshot
+            .imm_memtables
+            .iter()
+            .map(|memtable| memtable.approximate_size())
+            .sum();
+        frozen_bytes + snapshot.memtable.approximate_size()
+    }
+
     /// 当前有几张冻结的 memtable。它们还没有落盘，点查与扫描都要逐张去看。
     pub fn imm_memtable_count(&self) -> usize {
         self.snapshot().imm_memtables.len()
@@ -1218,6 +1231,23 @@ mod tests {
             state.imm_memtables[0].get(b"a"),
             Some(Bytes::from_static(b"1"))
         );
+    }
+
+    // memtable 的字节数把可写的表与冻结的表都算上；冻结不改变总数，flush 之后才减少。
+    #[test]
+    fn memtable_bytes_counts_mutable_and_frozen_tables() {
+        let storage = open_without_auto_freeze();
+        assert_eq!(storage.memtable_bytes(), 0);
+
+        storage.put(b"a", b"1").unwrap();
+        freeze(&storage);
+        storage.put(b"bb", b"22").unwrap();
+
+        assert_eq!(storage.memtable_bytes(), 2 + 4);
+
+        storage.flush_all_imm_memtables().unwrap();
+
+        assert_eq!(storage.memtable_bytes(), 4);
     }
 
     // 冻结不丢数据：冻结前写入的 key 之后照样读得到。

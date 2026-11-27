@@ -3,6 +3,8 @@
 //! 写放大与读放大的分子只有引擎自己知道，所以每个写文件、读文件的位置
 //! 都要往这里累加。计数器之间互相独立，各自用 `Relaxed` 递增即可。
 
+use std::iter::Sum;
+use std::ops::Add;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 引擎运行期间一直累加的计数器，可以被多个线程同时更新。
@@ -161,6 +163,33 @@ impl StatsSnapshot {
     }
 }
 
+/// 两份读数逐项相加。多个引擎（例如多个 region 各一个 `Db`）的计数器合成一份时用它。
+impl Add for StatsSnapshot {
+    type Output = StatsSnapshot;
+
+    fn add(self, other: StatsSnapshot) -> StatsSnapshot {
+        StatsSnapshot {
+            user_bytes_written: self.user_bytes_written + other.user_bytes_written,
+            wal_bytes_written: self.wal_bytes_written + other.wal_bytes_written,
+            wal_syncs: self.wal_syncs + other.wal_syncs,
+            flush_bytes_written: self.flush_bytes_written + other.flush_bytes_written,
+            compaction_bytes_written: self.compaction_bytes_written
+                + other.compaction_bytes_written,
+            gets: self.gets + other.gets,
+            tables_probed: self.tables_probed + other.tables_probed,
+            tables_skipped_by_bloom: self.tables_skipped_by_bloom + other.tables_skipped_by_bloom,
+            blocks_read: self.blocks_read + other.blocks_read,
+        }
+    }
+}
+
+/// 让 `.sum()` 能直接把一串读数加起来：从全 0 的读数开始，逐个加上去。
+impl Sum for StatsSnapshot {
+    fn sum<I: Iterator<Item = StatsSnapshot>>(iter: I) -> StatsSnapshot {
+        iter.fold(StatsSnapshot::default(), |total, snapshot| total + snapshot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +288,49 @@ mod tests {
             snapshot.user_bytes_written,
             threads * updates_per_thread * 3
         );
+    }
+
+    // 几份读数相加：每个字段各自相加；空的一串加起来是全 0。
+    #[test]
+    fn snapshots_add_field_by_field() {
+        let first = StatsSnapshot {
+            user_bytes_written: 1,
+            wal_bytes_written: 2,
+            wal_syncs: 3,
+            flush_bytes_written: 4,
+            compaction_bytes_written: 5,
+            gets: 6,
+            tables_probed: 7,
+            tables_skipped_by_bloom: 8,
+            blocks_read: 9,
+        };
+        let second = StatsSnapshot {
+            user_bytes_written: 10,
+            wal_bytes_written: 20,
+            wal_syncs: 30,
+            flush_bytes_written: 40,
+            compaction_bytes_written: 50,
+            gets: 60,
+            tables_probed: 70,
+            tables_skipped_by_bloom: 80,
+            blocks_read: 90,
+        };
+
+        let total: StatsSnapshot = [first, second].into_iter().sum();
+
+        let expected = StatsSnapshot {
+            user_bytes_written: 11,
+            wal_bytes_written: 22,
+            wal_syncs: 33,
+            flush_bytes_written: 44,
+            compaction_bytes_written: 55,
+            gets: 66,
+            tables_probed: 77,
+            tables_skipped_by_bloom: 88,
+            blocks_read: 99,
+        };
+        assert_eq!(total, expected);
+        let empty: StatsSnapshot = std::iter::empty().sum();
+        assert_eq!(empty, StatsSnapshot::default());
     }
 }

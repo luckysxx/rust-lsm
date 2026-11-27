@@ -61,6 +61,26 @@ pub fn missing_key(index: u64) -> [u8; KEY_SIZE] {
     encode_key(index * 2 + 1)
 }
 
+/// 把 `num` 个存在的 key（编号 `0..num`）按编号均匀切成 `regions` 段，返回段与段之间的
+/// 切分点：`regions - 1` 个，严格递增。第 i 个切分点是编号 `num * i / regions` 的 key，
+/// 每段的 key 数相差不超过 1。`regions` 为 1 时没有切分点。
+///
+/// # Panics
+///
+/// `regions` 为 0，或者大于 `num`（有的段一个 key 都分不到，切分点会重复）。
+pub fn split_keys(num: u64, regions: u64) -> Vec<Vec<u8>> {
+    assert!(
+        regions > 0 && regions <= num,
+        "region 数必须在 1..=num 之间"
+    );
+    (1..regions)
+        .map(|i| {
+            let index = u128::from(num) * u128::from(i) / u128::from(regions);
+            existing_key(index as u64).to_vec()
+        })
+        .collect()
+}
+
 /// `0..count` 的一个随机排列（Fisher–Yates）。
 pub fn shuffled_indexes(count: u64, rng: &mut Rng) -> Vec<u64> {
     let mut indexes: Vec<u64> = (0..count).collect();
@@ -164,6 +184,60 @@ impl Workload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 切成一段时没有切分点；切成四段时切在编号 2、5、7，即 num * i / regions 处。
+    #[test]
+    fn split_keys_cut_at_even_positions() {
+        assert!(split_keys(10, 1).is_empty());
+
+        let keys = split_keys(10, 4);
+
+        let expected: Vec<Vec<u8>> = [2, 5, 7]
+            .into_iter()
+            .map(|index| existing_key(index).to_vec())
+            .collect();
+        assert_eq!(keys, expected);
+    }
+
+    // 每段的 key 数相差不超过 1；region 数等于 key 数时每段恰好一个 key。
+    #[test]
+    fn split_keys_give_every_region_a_fair_share() {
+        for (num, regions) in [(1000, 7), (5, 5), (100_000, 64)] {
+            let keys = split_keys(num, regions);
+            assert_eq!(keys.len() as u64, regions - 1);
+
+            let mut counts = vec![0u64; regions as usize];
+            for index in 0..num {
+                let key = existing_key(index);
+                // 落在第几段：有几个切分点不大于它。
+                let region = keys
+                    .iter()
+                    .filter(|split| split.as_slice() <= &key[..])
+                    .count();
+                counts[region] += 1;
+            }
+            let smallest = counts.iter().min().unwrap();
+            let largest = counts.iter().max().unwrap();
+            assert!(
+                largest - smallest <= 1,
+                "num {num}，regions {regions}：{counts:?}"
+            );
+        }
+    }
+
+    // region 数为 0 或者比 key 还多，是调用方的错误。
+    #[test]
+    #[should_panic]
+    fn split_keys_reject_zero_regions() {
+        split_keys(10, 0);
+    }
+
+    // region 数比 key 还多时，有的段分不到 key。
+    #[test]
+    #[should_panic]
+    fn split_keys_reject_more_regions_than_keys() {
+        split_keys(3, 4);
+    }
 
     // 种子相同则序列相同，种子不同则序列不同。
     #[test]

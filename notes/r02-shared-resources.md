@@ -1,15 +1,210 @@
 # 多个 region 共享资源
 
-状态：未教学
+状态：部分已整理（设计已定，代码未写）
 
-## 主要内容大纲
+## 位置
 
-- 每个 `Db` 各起一个 flush 线程、一个 compaction 线程、各有一份块缓存：region 多了之后线程数、内存与缓存都失控。
-- 共享的块缓存（按 region 与 SST 编号区分条目）。
-- flush 与 compaction 交给固定数量的线程，并设引擎级的并发上限；对照 mito2 的 worker 与 GreptimeDB #9932（`CompactDispatcher` 的上限按 worker 计算的问题）。
-- 全局的 memtable 内存上限：总量超过时挑 region flush（对照 mito2 的 `WriteBufferManager`）。
-- 本篇用同步线程做到共享与总上限；换成线程池、worker 模式或异步 Rust 留到 [R04](r04-concurrency-model.md)，用基准比较。
+R01 让一个管理者（`Store`）管多个 region，每个 region 是一个完整的 `Db`。本篇把 `Db` 各自独占的资源收成整个引擎一份，由各 region 共用；R03 分裂会用到本篇准备的"停下一个 region 的后台工作"。本篇只用普通的同步线程，换成 worker 模式或异步 Rust 是 [R04](r04-concurrency-model.md)（不在主线）。
+
+## 背景：资源跟着 region 数涨
+
+`Db` 是按"进程里唯一的数据库"设计的：打开时自己起后台线程、自己留一块缓存、自己定内存预算。一个 `Db` 时这样没有问题；一个管理者手里有 N 个时：
+
+| 资源 | 每个 `Db` 一份 | N 个 region |
+|---|---|---|
+| flush 线程 | 1 个，每 50 毫秒醒一次 | N 个 |
+| compaction 线程 | 1 个，每 50 毫秒醒一次 | N 个 |
+| 块缓存 | `block_cache_size` 字节 | N 倍 |
+| memtable | 到 `memtable_size_limit` 就冻结 | N 倍，没有总上限 |
+
+region 数会一直变大：分裂让 region 变多；到了分布式阶段，region 是复制与迁移的单位，要保持小，一台机器上常有成百上千个。于是出现两个问题：
+
+- **总量跟着 region 数涨，不跟着机器涨。** 核数与内存不变，region 从 4 个到 400 个，占用涨 100 倍。
+- **切开的资源互相借不了。** 热 region 的缓存不够用，冷 region 的闲着；一个 region 积压了合并任务，别的 region 的空闲线程帮不上。
+
+目标是倒过来：**资源按机器定额度，由引擎统一持有，region 按需取用。**
+
+## 三种共享
+
+四样资源虽然都叫"共享"，共享的东西不一样：
+
+- **flush 线程、compaction 线程：共享干活的人。** 一组线程替所有 region 干活，数据仍是各 region 自己的。
+- **块缓存：共享容器。** 所有 region 的块放进一个缓存，一个总容量，一起淘汰；热 region 自然多占。
+- **memtable：只共享额度。** 表本身必须留在各 region 里：region 要能单独分裂、单独搬走，数据混进一张表，flush 出的 SST 也会混在一起，再也切不开。共享的只是"一共能用多少字节"。
+
+## 线程池
+
+### 原来的线程靠什么工作
+
+每个 `Db` 的 flush 线程一出生就拿到这个 region 的引擎（`Arc<LsmStorage>`）和一条只有这个 `Db` 会往里发的通道。三件事因此不用操心：flush 谁（手里只有一个引擎）；谁通知它（`put` 发现冻结了一张表，往自己的通道发 `Wake`；没人通知时 `recv_timeout` 每 50 毫秒醒一次）；什么时候结束（`Db` 关闭时发 `Stop` 再 `join`，同生同死）。
+
+线程改成共享的以后，这三件事都要重新设计；"定时醒来"也不再自动存在：共享线程醒来时不知道该看哪个 region，想定时检查只能另起一个线程，把各 region 定期推进队列。
+
+### 结构：线程自己取活
+
+固定 N 个线程，一个共享的任务队列。派活有两种做法：一个调度者看谁空了就塞给谁（线程做完要先通知调度者），或者线程做完自己去队头取下一件、队列空了就睡。后者少一个角色、少一来一回，线程池基本都用它。
+
+"睡下、有任务时被叫醒"就是 `Mutex<VecDeque<任务>>` 加 `Condvar`。标准库的 `mpsc` 只允许一个接收者，不能让几个线程从同一条通道取。
+
+### 消息的含义："去看一眼"
+
+队列里的消息不是"flush 某个 region 的第 5 张表"，而是"**去看一眼这个 region，有冻结的表就写掉**"。线程按 region 那一刻的状态做，消息不保证有活。这样一来：
+
+- 晚到无害：排队时那个 region 已经被别的途径 flush 干净，线程看一眼就返回。
+- 重复无害：两条消息只会多跑一趟，不会出错。
+- 对象变了也无害：排队时 region 分裂了，父 region 已经 flush 干净、版本号挡住了新写入，线程看到空列表就返回。
+
+消息里放引擎的指针还是 region ID：放指针简单，代价是旧 region 在队列排到它之前不会释放；放 ID 要求线程池维护一张"ID → region"的表，并跟着分裂更新。
+
+### 去重
+
+重复消息虽然无害，却占线程：池子只有 2 个线程，同一个 region 排了两条，两个线程会同时 flush 它（引擎里的 `flush_lock` 让它们轮流拿锁），其他 region 干等。
+
+去重就是把"已经在队列里"记在某处，入队前查一下。可以记在队列里（队列配一个集合，按 key 查，Redis 里常见 List 配 Set、`SADD` 返回 1 才入队，叫合并重复请求），也可以记在 region 身上的一个 `queued` 标记里。后者不要求消息能算哈希，还能和下面的停止状态放在同一把锁里。
+
+`queued` 要在**出队、开始干活时**清掉，而不是干完再清：标记的含义是"队列里有它的消息"，出队后这件事就不成立了。干完再清的话，线程看到冻结列表空了、正要收工的那一刻又冻结了一张表，这次入队会因为"已在队列"被跳过，可再也没有人会处理它；开始时清，最坏只是多跑一趟。
+
+### 停下一个 region：在途计数与停止标志
+
+分裂、删除 region、关闭管理者都需要"这个 region 不再接新活，正在做的做完"：比如分裂正在给父 region 的文件建硬链接时，后台还在给它写 SST 或换掉旧文件，子 region 拿到的文件集合就不对。
+
+排队中的消息无害（见上），危险的是正在执行的任务。用一个在途计数：开始时加一，结束时减一，减到零时唤醒等待者；要停的一方 `while running > 0 { wait }`。等待的是发起分裂或关闭的那个线程，这种操作很少，阻塞着等就行，不需要异步。
+
+只有计数不够：停的一方看到计数为 0、开始干自己的事，就在这时一个线程刚好取到一条排队的消息、计数加一、开始写文件。"看计数"与"决定开始"各做各的，中间有空当。补法是**停止标志与计数放在同一把锁里**：
+
+```rust
+struct RegionTasks {
+    stopped: bool,  // 置上之后不再接新任务；单向，不恢复
+    queued: bool,   // 队列里有它的消息
+    running: usize, // 正在执行的任务数
+}
+// 每个 region 一份 Mutex<RegionTasks> 加 Condvar
+```
+
+- 入队：已 `stopped` 或已 `queued` 就不入；否则置 `queued`，放锁后推进队列。
+- 出队开始：清 `queued`；已 `stopped` 就丢掉；否则 `running += 1`。
+- 结束：`running -= 1`，归零时 `notify_all`。
+- 停：置 `stopped`，等 `running` 归零。返回之后不会再有任务碰这个 region。
+
+标志叫"停止"而不叫"分裂"：删除、关闭用的是同一个动作。它是单向的，停掉的 region 不再恢复，少一种状态。
+
+## compaction
+
+### 谁来叫醒
+
+原来的 compaction 线程从来没有人发 `Wake`，完全靠每 50 毫秒醒来看一次：最该叫醒它的时刻是 flush 刚写出新文件，而那段代码在 flush 线程里，拿不到 compaction 的发送端。一个 `Db` 时这样足够（最多晚 50 毫秒，一次合并动辄几百毫秒），几百个 region 各自定时轮询就不合适了。
+
+共享以后由**最先知道的人**通知：flush 写出新文件后，往 compaction 队列放一条"去看看这个 region 要不要合并"（同样去重；flush 中途失败但已经写出文件也要放）。此外还有三个入口：打开时（恢复出的形状可能本来就该合并）、合并失败后的重试、分裂之后（子 region 要靠合并清掉范围外的数据）。
+
+### 一个任务一个时间片
+
+一次合并常常引出下一次，原来的内层循环一直做到没有任务。共享线程池里这会让一个 region 的长链占住线程，别的 region 的紧急 L0→L1 干等。这和 CPU 调度是同一类问题：region 是进程，一次 `compact_once` 是一个时间片，**做完一个、还有活就放回队尾**（轮转）。区别是合并不能中途打断，时间片就是一个任务。放回去只是一次加锁入队，和几百毫秒的合并相比可以忽略。RocksDB 也是每个后台任务只做一次合并，做完再重新挑。
+
+轮转只保证公平、不保证急事先办：前面排着几十个 region 时，紧急的 L0→L1 仍要等它们各做一个。按 L0 文件数等指标排优先级（对应 OS 的优先级调度、多级反馈队列）是性能优化，先留 TODO。
+
+### 并发上限
+
+flush 与 compaction 分两个池：一串长合并不能堵住 flush，否则冻结的 memtable 在内存里越积越多（RocksDB 的高、低优先级线程池）。compaction 池在整个引擎只有一个，**池里几个线程，全引擎最多就同时做几个合并**，上限天然按引擎算。GreptimeDB #9932 的问题正是上限按 worker 计算，实际总并发成了"worker 数 × 上限"。
+
+## 块缓存
+
+### 缓存键会撞
+
+缓存键是 `(sst_id, block_idx)`（`engine/src/table.rs` 的 `BlockCache`），而 `sst_id` 是每个 region 各自从头数的。直接共享，两个 region 的 7 号文件第 0 块互相覆盖，读出别的 region 的数据，这是正确性错误。
+
+### 键里放什么
+
+最直接的是加上 region：`(region_id, sst_id, block_idx)`。它不会撞，但分裂后有问题：子 region 用硬链接共享父 region 的文件（R03），同一个物理文件在父、子 region 下各有一个键。
+
+- 两个子 region 读的是同一文件的不同块（各读自己那一侧的 key），真正重复的只有跨切分点的块和索引等公共部分；父 region 退役后它的条目变冷，被 LRU 淘汰。
+- 真正的代价是**分裂后缓存全部失效**：热块挂在父 region 的键下，子 region 一个都命中不了，只能回磁盘读；而要分裂的往往正是最热的 region。
+
+所以键要**跟着文件走**：不管哪个 region 打开、文件叫什么名字，键都不变。候选：
+
+| 候选 | 问题 |
+|---|---|
+| 文件系统的 inode 号 | 硬链接共享 inode，这点符合；但文件删除后号码会被回收，新文件拿到旧号码，就会读到旧文件的缓存块 |
+| 文件内容的哈希 | 唯一，但要读完整个文件才算得出 |
+| 全引擎统一分配的文件号 | 可行，但要一个跨 region 的持久化计数器，分裂时子 region 还得沿用父 region 的号 |
+| 写文件时生成唯一 ID，存进文件 | 硬链接只是多一个名字，内容不变，谁打开都读到同一个 ID；永不复用，删掉的文件留下的条目只会变冷 |
+
+最后一种就是 RocksDB 的做法（块缓存键由创建文件时的会话 ID 与文件号推出，记在 SST 的属性里，文件被硬链接、备份后再打开，键不变）。
+
+## memtable 的总额度
+
+### 为什么单个上限不够
+
+每个 region 到 `memtable_size_limit` 就冻结，总量是"region 数 × 上限"。为了控制总量把单个上限调小，每次 flush 出的 SST 就很小，L0 被小文件淹没，合并更重。所以单个上限照旧，另加一条全局规则：**所有 region 的 memtable 加起来超过总额度时，挑几个 region 冻结并 flush。**
+
+把总额度静态平分给各 region 同样不行。写入集中在少数热点 region 时，热点 region 只有 1/N 的额度，很快写满，不停 flush 出小文件；冷门 region 的额度一直空着。SST 的总字节数不因切分而变，变的是文件个数：L0 的合并按文件个数触发（`level0_file_num_compaction_trigger`），文件小了，同样多的数据触发更多轮合并，每轮都要重写 L1 里重叠的部分，写放大上升；L0 的文件 key 范围互相重叠，点查要看的文件也更多。全局额度让热点 region 用上冷门 region 用不到的内存，flush 出的文件自然变大。
+
+有了全局额度，flush 出的文件大小随额度与挑选结果变化，不再等于某个固定的上限，所以 SST 的目标大小（合并输出的文件大小）要与 memtable 上限脱钩，单独设一个固定值。RocksDB 也是两个独立的选项：`write_buffer_size` 与 `target_file_size_base`。
+
+### 挑谁
+
+- **最大的**：一次腾出最多内存（mito2）。
+- **最老的**：最早开始写、一直没 flush 的（TiKV 默认 `write_buffer_flush_oldest_first = true`）。
+
+只挑最大的会漏掉又小又冷的 region：它攒不满单个上限、也轮不到全局挑选，于是永远不 flush。它的 WAL 一直删不掉（WAL 要等 flush 之后才能删，见 [L14](14-wal.md)），重启时每次重放；到了分布式阶段，是 Raft 日志一直截不掉。几百个这样的 region 加起来，还会占住总额度里不小的一块。只挑最老的则对大的那头不敏感，最老的可能很小、腾不出多少。mito2 两者都用：距上次 flush 超过 `auto_flush_interval` 的先 flush（按时间兜底），其余按大小从大到小。
+
+### 计数与水位
+
+- 写入时加；冻结后的表还占着内存，照样算；flush 完、表释放时才减。mito2 分两个计数：`memory_used`（全部）与 `memory_active`（还可写的）。
+- 超额后一直 flush 到一个更低的目标再停（mito2 是总额度的一半）。刚降到上限以下就停，下一次写入又超，会反复触发。
+- 远超额度时让写入等待（stall，mito2 的 `should_stall`），是另一层保护。
+
+## 不放进本篇的
+
+- **打开的文件数。** 每个 SST 一直开着一个文件句柄（`FileObject` 持有 `File`），region 与文件多了会碰到进程的文件数上限（macOS 终端默认软上限约 256）。RocksDB 用 `max_open_files` 加表缓存管理。
+- **每个 region 一份 WAL。** 同步写各自 fsync，group commit 只能在一个 region 内攒批。分布式阶段 Raft 日志就是 WAL，各 region 的引擎关掉自己的 WAL（TiKV 的 tablet 就是这样）。
+- 合并的优先级、块缓存分片、调度器的锁竞争：性能优化，留 TODO。
+
+## 本项目的做法
+
+已定：
+
+- engine 里新增共享资源结构，`Db` 打开时接收它；`Store` 建一份分给每个 region；单独使用的 `Db` 是只有一个成员的共享资源，不留两条代码路径。
+- 块缓存整个引擎一个；SST 写出时生成 128 位随机 ID 存进文件（格式升到版本 3），缓存键为 `(文件 ID, 块号)`。
+- flush 与 compaction 各一个固定线程数的池，线程从共享队列自己取活；消息的含义是"去看一眼"；每个 region 一份 `{stopped, queued, running}` 加条件变量，入队去重、出队清 `queued`、停 region 时等在途任务。
+- compaction 由 flush 写出文件、region 打开、合并失败重试、分裂之后这几处叫醒，不再轮询；每次做一个任务，还有活就放回队尾；池子大小就是全引擎的合并并发上限。
+- memtable 全局计数，超额时按大小挑 region 冻结并 flush，降到低水位为止。
+- SST 的目标大小与 memtable 上限脱钩，是一个固定值；多 region 基准平分资源时它也保持整份。
+
+待定（到对应的步骤再定）：
+
+- 队列里放引擎指针还是 region ID。
+- flush、合并失败后由谁、隔多久重试（原来靠定时醒来）。
+- memtable 额度要不要加按时间的兜底、要不要做写入等待。
+- 版本 2 的旧 SST 没有 ID 时怎么办。
+
+## 工业对照
+
+- **TiKV**（raftstore-v2 每个 region 一个 RocksDB，结构与本项目相同）：
+  - `src/config/mod.rs` 的 `CfResources` 是所有 tablet 共用的资源：`cache`（块缓存）、`compaction_thread_limiters`（合并的并发上限，RocksDB 的 `ConcurrentTaskLimiter`）、`write_buffer_managers`（memtable 总额度）。
+  - 同一文件的 `build_shared_rocks_env`：所有实例共用一个 Env（后台线程池），注释说明 RocksDB 只保证每个实例的 flush 线程数，多个实例共用时要手动调大高优先级线程数。
+  - `write_buffer_flush_oldest_first` 默认为真：超额时先 flush 最老的。
+- **GreptimeDB mito2**：
+  - `src/mito2/src/flush.rs` 的 `WriteBufferManagerImpl`：`reserve_mem`（写入）、`schedule_free_mem`（冻结，移出可写部分）、`free_mem`（释放）；`should_flush_engine`、`should_stall`、`flush_limit`（总额度的一半）。
+  - `src/mito2/src/worker/handle_flush.rs` 的 `flush_regions_on_engine_full`：先 flush 超过 `auto_flush_interval` 没 flush 的，再按 memtable 大小从大到小，直到低于 `flush_limit`。
+  - 文件 ID 是 UUID（`src/store-api/src/storage/file.rs` 的 `FileId`），全局唯一；SST 元数据缓存键为 `(RegionId, FileId)`（`src/mito2/src/cache.rs` 的 `SstMetaKey`）。
+  - `src/mito2/src/worker.rs` 的 `WorkerGroup::start` 按 region ID 把 region 映射到固定数量的 worker（`region_id_to_index`）；`src/mito2/src/memtable/bulk.rs` 的 `CompactDispatcher` 是 #9932 修过的并发上限。
+- **RocksDB**：Env 的高、低优先级线程池分别跑 flush 与 compaction；每个后台任务只做一次合并；块缓存键与文件路径无关，硬链接、备份后仍能命中。
+
+## 常见错误
+
+- **共享块缓存却沿用每个 region 自己的文件号做键。** 两个 region 的同号文件互相覆盖，读到别人的数据。
+- **用 inode 号做缓存键。** 文件删掉后号码被复用，新文件读到旧文件的块。
+- **缓存键里带 region。** 不会出错，但分裂后热数据全部失效。
+- **用 `mpsc` 做多线程的任务队列。** 它只有一个接收者。
+- **`queued` 等任务做完才清。** 收工前那一刻的新请求被当成重复丢掉，没有人再处理。
+- **只有在途计数，没有和它同锁的停止标志。** 停的一方看到 0 之后，一条排队的消息仍能溜进来开始执行。
+- **一个 region 的合并链一口气做完。** 线程被长链占住，别的 region 的紧急合并饿着。
+- **每个 worker 或每个 region 各有一份并发上限。** 总并发随 worker 数或 region 数涨（#9932）。
+- **全局额度只按大小挑。** 小而冷的 region 永不 flush，WAL 一直删不掉。
+- **刚降到额度以下就停止 flush。** 下一次写入又超，反复触发。
 
 ## 资料
 
-- GreptimeDB：`src/mito2/src/worker.rs`（`WorkerGroup::start`、`region_id_to_index`）、`src/mito2/src/memtable/bulk.rs`（`CompactDispatcher`）、`src/mito2/src/flush.rs`（`WriteBufferManager`）。
+- TiKV（commit `6cdd89619`）：`src/config/mod.rs`（`CfResources`、`build_shared_rocks_env`、`write_buffer_flush_oldest_first`）。
+- GreptimeDB（`references/greptimedb/`）：`src/mito2/src/flush.rs`、`src/mito2/src/worker/handle_flush.rs`、`src/mito2/src/worker.rs`、`src/mito2/src/memtable/bulk.rs`、`src/mito2/src/cache.rs`、`src/store-api/src/storage/file.rs`。
+- 本项目：`engine/src/db.rs`（原来的两个后台线程）、`engine/src/table.rs`（`BlockCache`）、`store/src/store.rs`（每个 region 一个 `Db`）。

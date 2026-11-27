@@ -188,6 +188,11 @@ impl Db {
         self.storage.imm_memtable_count()
     }
 
+    /// 可写的与冻结的 memtable 一共占了多少字节，见 [`LsmStorage::memtable_bytes`]。
+    pub fn memtable_bytes(&self) -> usize {
+        self.storage.memtable_bytes()
+    }
+
     /// 当前 L0 有几个 SST。
     pub fn l0_sstable_count(&self) -> usize {
         self.storage.l0_sstable_count()
