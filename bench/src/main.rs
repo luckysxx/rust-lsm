@@ -2,6 +2,7 @@
 //!
 //! 用法见 `lsm/README.md`；结果怎样保存见 `lsm/bench/results/README.md`。
 
+mod csv;
 mod proc_stats;
 mod runner;
 mod target;
@@ -57,6 +58,9 @@ const USAGE: &str = "\
                      （1 到 100，默认 10）
   --hot-op-percent N   readhot 负载里落在热点上的请求占百分之几（0 到 100，默认 90）
   --idle-secs N      idle 负载等几秒（至少 1，默认 10）
+  --csv PATH         除了打印 Markdown，再把结果追加到这个 CSV 文件：每段负载一行，
+                     参数与指标并排；文件不存在时先写表头，表头与这一版不同时报错（默认不写）
+  --label TEXT       写进 CSV 的 label 列，区分改动前后等（默认空）
   --help             显示本说明
 
 负载：fillseq（按顺序写）、fillrandom、overwrite、readrandom、readmissing、seekrandom（范围扫描）、
@@ -96,6 +100,10 @@ struct Args {
     regions: u64,
     /// 被测对象为 store 时资源怎样分。
     budget: Budget,
+    /// 结果另外追加到这个 CSV 文件；`None` 表示不写。
+    csv: Option<String>,
+    /// CSV 的 label 列。
+    label: String,
 }
 
 impl Args {
@@ -131,6 +139,32 @@ impl Args {
             ),
             _ => "--compaction none".to_string(),
         }
+    }
+
+    /// CSV 里描述这次运行的字段，顺序与 `csv::RUN_COLUMNS` 相同。
+    fn csv_run_fields(&self, run_id: u64) -> Vec<String> {
+        vec![
+            run_id.to_string(),
+            self.label.clone(),
+            self.target.clone(),
+            self.regions.to_string(),
+            self.budget.name().to_string(),
+            self.config.threads.to_string(),
+            self.config.num.to_string(),
+            self.config.value_size.to_string(),
+            self.config.batch_size.to_string(),
+            self.memtable_megabytes.to_string(),
+            self.block_cache_megabytes.to_string(),
+            self.compaction.clone(),
+            self.wal.clone(),
+            self.config.hot_key_percent.to_string(),
+            self.config.hot_op_percent.to_string(),
+        ]
+    }
+
+    /// 全部 key 各一份的大小：空间放大的分母。基准里没有删除，写满之后 key 的个数不变。
+    fn live_bytes(&self) -> u64 {
+        self.config.num * (KEY_SIZE + self.config.value_size) as u64
     }
 
     /// 被测对象为 store 时怎样切、资源怎样分。
@@ -208,6 +242,8 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
     let mut wal = "off".to_string();
     let mut regions = 1;
     let mut budget = Budget::PerRegion;
+    let mut csv = None;
+    let mut label = String::new();
 
     let mut index = 0;
     while index < raw.len() {
@@ -252,6 +288,8 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
                 budget = Budget::parse(value)
                     .ok_or_else(|| format!("--budget 应当是 per-region 或 split，实际是 {value}"))?
             }
+            "--csv" => csv = Some(value.clone()),
+            "--label" => label = value.clone(),
             _ => return Err(format!("不认识的选项：{flag}")),
         }
         index += 2;
@@ -337,6 +375,8 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
         wal,
         regions,
         budget,
+        csv,
+        label,
     }))
 }
 
@@ -369,6 +409,19 @@ fn main() -> ExitCode {
         }
     };
 
+    // 先确认 CSV 能接着写，免得跑完才发现表头对不上。
+    if let Some(path) = &args.csv
+        && let Err(message) = csv::check_file(path)
+    {
+        eprintln!("{message}");
+        return ExitCode::FAILURE;
+    }
+    // 运行开始时的 Unix 秒数，CSV 里同一次运行的各行靠它归到一起。
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+
     let target = create_target(&args.target, &args.engine_config(), &args.store_layout())
         .expect("名字在解析参数时已经检查过");
 
@@ -379,6 +432,15 @@ fn main() -> ExitCode {
     }
 
     print_report(target.as_ref(), &args, &results);
+
+    if let Some(path) = &args.csv {
+        let run_fields = args.csv_run_fields(run_id);
+        if let Err(message) = csv::append(path, &run_fields, &results, args.live_bytes()) {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("结果已追加到 {path}");
+    }
     ExitCode::SUCCESS
 }
 
@@ -434,6 +496,9 @@ fn print_report(target: &dyn KvTarget, args: &Args, results: &[WorkloadResult]) 
         std::env::consts::ARCH,
         cpus
     );
+    if let Some(path) = &args.csv {
+        println!("- CSV：追加到 `{path}`，label 为 `{}`", args.label);
+    }
     println!();
 
     println!("## 吞吐与延迟");
@@ -502,8 +567,7 @@ fn print_report(target: &dyn KvTarget, args: &Args, results: &[WorkloadResult]) 
         println!("不适用：{} 不写磁盘，没有引擎计数器。", target.name());
         return;
     }
-    // 空间放大的分母：全部 key 各一份的大小。基准里没有删除，写满之后 key 的个数不变。
-    let live_bytes = args.config.num * (KEY_SIZE + args.config.value_size) as u64;
+    let live_bytes = args.live_bytes();
     println!(
         "| 负载 | 用户写入 (字节) | 磁盘写入 (字节) | 其中 WAL (字节) | WAL fsync 次数 | 写放大 | 每次点查进入的 SST | 每次点查被 Bloom filter 排除的 SST | 每次点查读的数据块 | 结束时 L0 / L1 / … 的 SST | 结束时 SST 的总字节 | 空间放大 |"
     );
@@ -615,6 +679,41 @@ mod tests {
         assert_eq!(args.config.hot_key_percent, 10);
         assert_eq!(args.config.hot_op_percent, 90);
         assert_eq!(args.config.idle, Duration::from_secs(10));
+        assert_eq!(args.csv, None);
+        assert_eq!(args.label, "");
+    }
+
+    // --csv 与 --label 照原样读进来；描述运行的字段与 RUN_COLUMNS 一一对应。
+    #[test]
+    fn csv_flags() {
+        let args = parse_args(&strings(&[
+            "--csv",
+            "out.csv",
+            "--label",
+            "before",
+            "--target",
+            "store",
+            "--regions",
+            "16",
+            "--budget",
+            "split",
+        ]))
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(args.csv.as_deref(), Some("out.csv"));
+        let fields = args.csv_run_fields(42);
+        assert_eq!(fields.len(), csv::RUN_COLUMNS.len());
+        let column = |name: &str| {
+            let index = csv::RUN_COLUMNS.iter().position(|c| *c == name).unwrap();
+            fields[index].clone()
+        };
+        assert_eq!(column("run_id"), "42");
+        assert_eq!(column("label"), "before");
+        assert_eq!(column("target"), "store");
+        assert_eq!(column("regions"), "16");
+        assert_eq!(column("budget"), "split");
+        assert_eq!(column("block_cache_mb"), "64");
     }
 
     // 热点的两个百分比与 idle 的秒数照原样读进来；两种新负载可以写进 --workloads。

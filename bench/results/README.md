@@ -17,6 +17,24 @@ cargo run --release -p lsm-bench > bench/results/2026-10-07-btreemap-baseline.md
 - 代码状态：对应的改动说明；有版本库时写提交号。
 - 重复运行几次、数字浮动多大。
 
+## CSV：把多次运行收进一张表
+
+Markdown 是每次运行的完整记录；要横着比较多次运行（不同的 region 数、资源分法、改动前后）、画图时，另加 `--csv` 把结果追加到一个 CSV 文件，与同一组的 Markdown 放在一起，命名为 `日期-说明.csv`：
+
+```sh
+for regions in 1 4 16 64; do
+  cargo run --release -p lsm-bench -- --target store --regions $regions --budget split \
+    --label before --csv bench/results/2026-11-28-regions-before.csv \
+    > bench/results/2026-11-28-regions-before-$regions.md
+done
+```
+
+- 每段负载一行，参数与指标并排（长表）：前 15 列描述这次运行（`run_id` 是开始时的 Unix 秒数，同一次运行的各行相同；`label` 是 `--label` 给的文字），后面是这段负载的指标。
+- 数字写原始值、不取整；时间单位是秒（`_s`）或微秒（`_us`）。不适用的格子留空：`idle` 的吞吐与延迟，不写磁盘的被测对象的放大。
+- `sst_layout` 是 L0、L1、… 的文件数，用斜杠分隔（`3/5/0/0`）。合并策略只写名字，细项参数看 Markdown 的参数行。
+- 文件不存在或是空的时先写表头；已有的表头与这一版基准的列不同时，开跑之前就报错退出，不把两种列混在一个文件里。改了列之后换一个文件。
+- "合计"一行不写，需要时把各行相加。
+
 ## 比较两次结果的条件
 
 - 同一台机器、同样的电源状态，参数行（`--target`、`--threads`、`--num`、`--value-size`、`--seed`、`--scan-length`、`--memtable-mb`、`--block-cache-mb`、`--max-levels`、`--compaction` 与所选策略的参数、`--wal`、`--workloads`）除了要比较的那一项之外完全相同。
