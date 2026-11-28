@@ -2,11 +2,13 @@
 //!
 //! 用法见 `lsm/README.md`；结果怎样保存见 `lsm/bench/results/README.md`。
 
+mod proc_stats;
 mod runner;
 mod target;
 mod workload;
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use lsm::compaction::CompactionOptions;
 use lsm::compaction::leveled::LeveledOptions;
@@ -51,10 +53,16 @@ const USAGE: &str = "\
   --budget MODE      被测对象为 store 时，memtable 上限与块缓存怎样分给各 region：
                      per-region（每个 region 一整份，总量随 region 数涨）、
                      split（整份按 region 数平分，总量与单个引擎相同）（默认 per-region）
+  --hot-key-percent N  readhot 负载里热点占全部 key 的百分之几，热点是编号最小的一段 key
+                     （1 到 100，默认 10）
+  --hot-op-percent N   readhot 负载里落在热点上的请求占百分之几（0 到 100，默认 90）
+  --idle-secs N      idle 负载等几秒（至少 1，默认 10）
   --help             显示本说明
 
 负载：fillseq（按顺序写）、fillrandom、overwrite、readrandom、readmissing、seekrandom（范围扫描）、
-compact（把磁盘上的全部 SST 合并成一层，只做一次；不在默认列表里）。
+compact（把磁盘上的全部 SST 合并成一层，只做一次；不在默认列表里）、
+readhot（点查集中在编号最小的一段 key 上）、idle（什么也不做，看后台线程的开销）；
+后两种是为多 region 的对比加的，也不在默认列表里。
 每段负载计时结束后，等引擎把冻结的表全部写成文件、后台合并做完，再开始下一段；
 等待的时间单独列出，不计入吞吐。
 被测对象：btreemap（互斥锁加 BTreeMap）、memtable（引擎的单张 memtable）、engine（引擎层）、
@@ -178,6 +186,9 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
         threads: 1,
         scan_length: 100,
         batch_size: 1,
+        hot_key_percent: 10,
+        hot_op_percent: 90,
+        idle: Duration::from_secs(10),
     };
     let mut workloads = Workload::DEFAULT.to_vec();
     let mut target = "btreemap".to_string();
@@ -217,6 +228,9 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
             "--threads" => config.threads = parse_number(flag, value)? as usize,
             "--batch-size" => config.batch_size = parse_number(flag, value)? as usize,
             "--scan-length" => config.scan_length = parse_number(flag, value)? as usize,
+            "--hot-key-percent" => config.hot_key_percent = parse_number(flag, value)?,
+            "--hot-op-percent" => config.hot_op_percent = parse_number(flag, value)?,
+            "--idle-secs" => config.idle = Duration::from_secs(parse_number(flag, value)?),
             "--memtable-mb" => memtable_megabytes = parse_number(flag, value)? as usize,
             "--block-cache-mb" => block_cache_megabytes = parse_number(flag, value)? as usize,
             "--max-levels" => max_levels = parse_number(flag, value)? as usize,
@@ -260,6 +274,15 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
     }
     if config.scan_length == 0 {
         return Err("--scan-length 必须至少为 1".to_string());
+    }
+    if !(1..=100).contains(&config.hot_key_percent) {
+        return Err("--hot-key-percent 必须在 1 到 100 之间".to_string());
+    }
+    if config.hot_op_percent > 100 {
+        return Err("--hot-op-percent 必须在 0 到 100 之间".to_string());
+    }
+    if config.idle.is_zero() {
+        return Err("--idle-secs 必须至少为 1".to_string());
     }
     if memtable_megabytes == 0 {
         return Err("--memtable-mb 必须至少为 1".to_string());
@@ -380,7 +403,7 @@ fn print_report(target: &dyn KvTarget, args: &Args, results: &[WorkloadResult]) 
         println!("- 被测对象说明：{details}");
     }
     println!(
-        "- 参数：`--target {} --regions {} --budget {} --threads {} --batch-size {} --num {} --value-size {} --seed {} --scan-length {} --memtable-mb {} --block-cache-mb {} --max-levels {} {} --wal {} --workloads {}`",
+        "- 参数：`--target {} --regions {} --budget {} --threads {} --batch-size {} --num {} --value-size {} --seed {} --scan-length {} --hot-key-percent {} --hot-op-percent {} --idle-secs {} --memtable-mb {} --block-cache-mb {} --max-levels {} {} --wal {} --workloads {}`",
         args.target,
         args.regions,
         args.budget.name(),
@@ -390,6 +413,9 @@ fn print_report(target: &dyn KvTarget, args: &Args, results: &[WorkloadResult]) 
         config.value_size,
         config.seed,
         config.scan_length,
+        config.hot_key_percent,
+        config.hot_op_percent,
+        config.idle.as_secs(),
         args.memtable_megabytes,
         args.block_cache_megabytes,
         args.max_levels,
@@ -417,6 +443,16 @@ fn print_report(target: &dyn KvTarget, args: &Args, results: &[WorkloadResult]) 
     );
     println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     for result in results {
+        // idle 没有操作：吞吐与延迟不适用，只列耗时。
+        if result.ops == 0 {
+            println!(
+                "| {} | 0 | {:.3} | — | — | — | — | — | — | — | {:.3} |",
+                result.workload.name(),
+                result.elapsed.as_secs_f64(),
+                result.drain.as_secs_f64(),
+            );
+            continue;
+        }
         let latency = &result.latency_nanos;
         println!(
             "| {} | {} | {:.3} | {:.0} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {:.3} |",
@@ -431,6 +467,31 @@ fn print_report(target: &dyn KvTarget, args: &Args, results: &[WorkloadResult]) 
             micros(latency.max()),
             result.found,
             result.drain.as_secs_f64(),
+        );
+    }
+    println!();
+
+    println!("## CPU 与线程");
+    println!();
+    println!(
+        "CPU 时间是整个进程的（所有线程合计，含基准自己的工作线程），由 `getrusage` 读出；\
+         线程数在计时结束、工作线程退出之后读，基本是被测对象的后台线程加主线程。"
+    );
+    println!();
+    println!("| 负载 | 计时期间 CPU (s) | 平均用的核数 | 等后台期间 CPU (s) | 结束时的线程数 |");
+    println!("| --- | ---: | ---: | ---: | ---: |");
+    for result in results {
+        let threads = match result.threads {
+            Some(count) => count.to_string(),
+            None => "—".to_string(),
+        };
+        println!(
+            "| {} | {:.3} | {:.2} | {:.3} | {} |",
+            result.workload.name(),
+            result.cpu.as_secs_f64(),
+            result.cores_used(),
+            result.drain_cpu.as_secs_f64(),
+            threads,
         );
     }
     println!();
@@ -551,6 +612,42 @@ mod tests {
         assert_eq!(args.wal, "off");
         assert!(!args.engine_config().enable_wal);
         assert_eq!(args.store_layout(), StoreLayout::single(1_000_000));
+        assert_eq!(args.config.hot_key_percent, 10);
+        assert_eq!(args.config.hot_op_percent, 90);
+        assert_eq!(args.config.idle, Duration::from_secs(10));
+    }
+
+    // 热点的两个百分比与 idle 的秒数照原样读进来；两种新负载可以写进 --workloads。
+    #[test]
+    fn hot_and_idle_flags() {
+        let args = parse_args(&strings(&[
+            "--hot-key-percent",
+            "5",
+            "--hot-op-percent",
+            "99",
+            "--idle-secs",
+            "3",
+            "--workloads",
+            "fillrandom,readhot,idle",
+        ]))
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(args.config.hot_key_percent, 5);
+        assert_eq!(args.config.hot_op_percent, 99);
+        assert_eq!(args.config.idle, Duration::from_secs(3));
+        let expected = [Workload::FillRandom, Workload::ReadHot, Workload::Idle];
+        assert_eq!(args.workloads, expected);
+    }
+
+    // 热点占 0% 或超过 100%、请求超过 100%、等 0 秒，都是错误。
+    #[test]
+    fn bad_hot_and_idle_arguments_are_rejected() {
+        assert!(parse_args(&strings(&["--hot-key-percent", "0"])).is_err());
+        assert!(parse_args(&strings(&["--hot-key-percent", "101"])).is_err());
+        assert!(parse_args(&strings(&["--hot-op-percent", "101"])).is_err());
+        assert!(parse_args(&strings(&["--idle-secs", "0"])).is_err());
+        assert!(parse_args(&strings(&["--hot-op-percent", "0"])).is_ok());
     }
 
     // --regions 与 --budget 决定 store 怎样切、资源怎样分；切分按 --num 个 key 算。

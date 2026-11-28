@@ -211,6 +211,7 @@ name = "lsm-bench"
 version = "0.1.0"
 dependencies = [
  "hdrhistogram",
+ "libc",
  "lsm",
  "lsm-store",
  "tempfile",

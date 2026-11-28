@@ -124,11 +124,17 @@ pub enum Workload {
     /// 把磁盘上的全部 SST 合并成一层，只做一次，在一个线程里做。
     /// 名字沿用 RocksDB 的 `db_bench`。被测对象没有 compaction 时什么也不做。
     Compact,
+    /// `num` 次点查，key 按热点集合挑：编号最小的一段 key 是热点，大部分请求落在
+    /// 这一段里，见 [`HotSpot`]。热点连续，所以按 key 切分的 region 里只有前几个是热的。
+    ReadHot,
+    /// 什么也不做，主线程等 `--idle-secs` 秒。用来看没有请求时后台线程花多少 CPU、
+    /// 有多少个线程。没有操作，吞吐与延迟不适用。
+    Idle,
 }
 
 impl Workload {
     /// 全部负载，命令行上的名字从这里查。
-    pub const ALL: [Workload; 7] = [
+    pub const ALL: [Workload; 9] = [
         Workload::FillSeq,
         Workload::FillRandom,
         Workload::Overwrite,
@@ -136,11 +142,14 @@ impl Workload {
         Workload::ReadMissing,
         Workload::SeekRandom,
         Workload::Compact,
+        Workload::ReadHot,
+        Workload::Idle,
     ];
 
     /// 不指定 `--workloads` 时依次执行的负载。不含 `fillseq`：它与 `fillrandom`
     /// 写的是同一批 key，两个都执行时后一个相当于覆盖写。也不含 `compact`：
     /// 默认的这组负载用来和之前的记录对比，加进 compaction 会改变后面每段的数字。
+    /// `readhot` 与 `idle` 是为多 region 的对比加的（R02），同样不在默认列表里。
     pub const DEFAULT: [Workload; 5] = [
         Workload::FillRandom,
         Workload::Overwrite,
@@ -158,6 +167,8 @@ impl Workload {
             Workload::ReadMissing => "readmissing",
             Workload::SeekRandom => "seekrandom",
             Workload::Compact => "compact",
+            Workload::ReadHot => "readhot",
+            Workload::Idle => "idle",
         }
     }
 
@@ -177,7 +188,63 @@ impl Workload {
             Workload::SeekRandom => 5,
             Workload::FillSeq => 6,
             Workload::Compact => 7,
+            Workload::ReadHot => 8,
+            Workload::Idle => 9,
         }
+    }
+}
+
+/// 热点集合（YCSB 的 hotspot 分布）：编号最小的 `keys` 个 key 是热点，每次挑 key 时
+/// 有 `op_percent`% 的概率在热点里均匀地挑，其余时候在剩下的 key 里均匀地挑。
+///
+/// 热点放在编号的开头、连续一段，是为了让它落进少数几个 region（region 按编号连续切）；
+/// 散在各处的热点（如 YCSB 默认的 scrambled Zipfian）会让每个 region 分到的差不多，
+/// 看不出共享块缓存的好处。热点内部均匀、边界清楚，热数据有多大可以直接算出来与缓存比。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotSpot {
+    /// 一共有几个存在的 key（`--num`），编号 `0..key_count`。
+    pub key_count: u64,
+    /// 热点有几个 key：编号 `0..keys`。至少 1 个，至多 `key_count` 个。
+    pub keys: u64,
+    /// 落在热点里的请求占百分之几，0 到 100。
+    pub op_percent: u64,
+}
+
+impl HotSpot {
+    /// 热点占 `key_percent`% 的 key（向下取整，但至少 1 个），`op_percent`% 的请求落在热点里。
+    ///
+    /// # Panics
+    ///
+    /// `key_count` 为 0，`key_percent` 不在 1..=100，或 `op_percent` 大于 100。
+    pub fn new(key_count: u64, key_percent: u64, op_percent: u64) -> Self {
+        assert!(key_count > 0, "至少要有一个 key");
+        assert!(
+            (1..=100).contains(&key_percent),
+            "热点占的百分比必须在 1..=100 之间"
+        );
+        assert!(op_percent <= 100, "请求的百分比不能超过 100");
+        let keys = u128::from(key_count) * u128::from(key_percent) / 100;
+        let keys = (keys as u64).max(1);
+        Self {
+            key_count,
+            keys,
+            op_percent,
+        }
+    }
+
+    /// 按热点集合挑一个存在的 key 的编号，在 `0..key_count` 之内。
+    ///
+    /// 先用 `rng.below(100)` 决定这次落不落在热点里（小于 `op_percent` 就落在热点里），
+    /// 再在对应的那一段里均匀地挑。热点占满全部 key 时（`keys == key_count`），
+    /// 剩下的一段是空的，不掷这一次，直接在全部 key 里挑。
+    pub fn pick(&self, rng: &mut Rng) -> u64 {
+        if self.key_count == self.keys {
+            return rng.below(self.key_count);
+        }
+        if rng.below(100) < self.op_percent {
+            return rng.below(self.keys);
+        }
+        self.keys + rng.below(self.key_count - self.keys)
     }
 }
 
@@ -330,6 +397,110 @@ mod tests {
         }
         assert!(!Workload::DEFAULT.contains(&Workload::FillSeq));
         assert!(!Workload::DEFAULT.contains(&Workload::Compact));
-        assert_eq!(Workload::DEFAULT.len() + 2, Workload::ALL.len());
+        assert_eq!(Workload::DEFAULT.len() + 4, Workload::ALL.len());
+        assert!(!Workload::DEFAULT.contains(&Workload::ReadHot));
+        assert!(!Workload::DEFAULT.contains(&Workload::Idle));
+    }
+
+    // ---- 热点集合 ----
+
+    // 热点的 key 数按百分比向下取整，至少 1 个；百分之百时就是全部 key。
+    #[test]
+    fn hot_spot_size_follows_percent() {
+        assert_eq!(HotSpot::new(1000, 10, 90).keys, 100);
+        assert_eq!(HotSpot::new(1005, 10, 90).keys, 100);
+        assert_eq!(HotSpot::new(5, 10, 90).keys, 1);
+        assert_eq!(HotSpot::new(1000, 100, 90).keys, 1000);
+        assert_eq!(HotSpot::new(MAX_KEYS, 50, 90).keys, MAX_KEYS / 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "1..=100")]
+    fn hot_spot_rejects_zero_percent() {
+        HotSpot::new(1000, 0, 90);
+    }
+
+    #[test]
+    #[should_panic(expected = "不能超过 100")]
+    fn hot_spot_rejects_op_percent_over_100() {
+        HotSpot::new(1000, 10, 101);
+    }
+
+    /// 用固定的种子挑 `draws` 次，返回落在热点里的次数；顺带检查每个编号都在范围之内。
+    fn count_hot_picks(spot: &HotSpot, draws: u64) -> u64 {
+        let mut rng = Rng::new(7);
+        let mut hot = 0;
+        for _ in 0..draws {
+            let index = spot.pick(&mut rng);
+            assert!(index < spot.key_count, "编号 {index} 超出了 key 的范围");
+            if index < spot.keys {
+                hot += 1;
+            }
+        }
+        hot
+    }
+
+    // 九成请求落在一成的 key 上：落在热点里的比例接近 90%，其余的落在热点之外。
+    #[test]
+    fn hot_spot_sends_most_picks_to_hot_keys() {
+        let spot = HotSpot::new(10_000, 10, 90);
+        let draws = 100_000;
+
+        let hot = count_hot_picks(&spot, draws);
+
+        let hot_percent = hot as f64 * 100.0 / draws as f64;
+        assert!(
+            (89.0..91.0).contains(&hot_percent),
+            "落在热点里的比例是 {hot_percent}%"
+        );
+    }
+
+    // 热点内外各自是均匀的：把热点与其余的 key 各分成两半，每半分到的次数差不多。
+    #[test]
+    fn hot_spot_is_uniform_inside_and_outside() {
+        let spot = HotSpot::new(10_000, 10, 50);
+        let mut rng = Rng::new(11);
+        let mut halves = [0u64; 4];
+        for _ in 0..100_000 {
+            let index = spot.pick(&mut rng);
+            let half = if index < spot.keys {
+                usize::from(index >= spot.keys / 2)
+            } else {
+                2 + usize::from(index - spot.keys >= (spot.key_count - spot.keys) / 2)
+            };
+            halves[half] += 1;
+        }
+        // 每半约 25000 次。
+        for count in halves {
+            assert!((24_000..26_000).contains(&count), "各半的次数：{halves:?}");
+        }
+    }
+
+    // 两个极端：0% 的请求时一次也不落在热点里，100% 时每次都落在热点里。
+    #[test]
+    fn hot_spot_extremes_of_op_percent() {
+        assert_eq!(count_hot_picks(&HotSpot::new(1000, 10, 0), 10_000), 0);
+        assert_eq!(
+            count_hot_picks(&HotSpot::new(1000, 10, 100), 10_000),
+            10_000
+        );
+    }
+
+    // 热点占满全部 key：剩下的一段是空的，不能去那里挑，每次都落在热点里。
+    #[test]
+    fn hot_spot_covering_all_keys_always_picks_hot() {
+        assert_eq!(count_hot_picks(&HotSpot::new(1000, 100, 0), 10_000), 10_000);
+        assert_eq!(count_hot_picks(&HotSpot::new(1, 50, 90), 1000), 1000);
+    }
+
+    // 同样的种子挑出同样的序列，结果可以复现。
+    #[test]
+    fn hot_spot_picks_are_reproducible() {
+        let spot = HotSpot::new(1000, 10, 90);
+        let mut first = Rng::new(3);
+        let mut second = Rng::new(3);
+        for _ in 0..1000 {
+            assert_eq!(spot.pick(&mut first), spot.pick(&mut second));
+        }
     }
 }

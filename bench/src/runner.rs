@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use hdrhistogram::Histogram;
 use lsm::stats::StatsSnapshot;
 
+use crate::proc_stats::{cpu_time, thread_count};
 use crate::target::{KvTarget, SstLayout};
 use crate::workload::{
-    KEY_SIZE, Rng, Workload, existing_key, make_value, missing_key, shuffled_indexes,
+    HotSpot, KEY_SIZE, Rng, Workload, existing_key, make_value, missing_key, shuffled_indexes,
 };
 
 /// 相邻两个线程的种子相差这么多，各线程的随机序列互不相同。
@@ -31,6 +32,12 @@ pub struct Config {
     /// 写负载每次调用写入几条记录：1 是一条一条 `put`，大于 1 时连续几条攒成一批交给
     /// `put_batch`。延迟按每次调用计。
     pub batch_size: usize,
+    /// readhot 负载里热点占全部 key 的百分之几，1 到 100。
+    pub hot_key_percent: u64,
+    /// readhot 负载里落在热点上的请求占百分之几，0 到 100。
+    pub hot_op_percent: u64,
+    /// idle 负载等多久。
+    pub idle: Duration,
 }
 
 impl Config {
@@ -42,6 +49,7 @@ impl Config {
         match workload {
             Workload::SeekRandom => (self.num / self.scan_length as u64).max(1),
             Workload::Compact => 1,
+            Workload::Idle => 0,
             _ => self.num,
         }
     }
@@ -55,6 +63,13 @@ pub struct WorkloadResult {
     pub elapsed: Duration,
     /// 计时结束之后，等后台工作做完又花了多久。不计入吞吐。
     pub drain: Duration,
+    /// 计时期间整个进程花掉的 CPU 时间（所有线程合计，含基准自己的工作线程）。
+    pub cpu: Duration,
+    /// 等后台工作做完的那段时间里，整个进程花掉的 CPU 时间。
+    pub drain_cpu: Duration,
+    /// 计时结束、工作线程都退出之后进程里有几个线程：基本只剩被测对象的后台线程与主线程。
+    /// 读不出来时为 `None`。
+    pub threads: Option<usize>,
     /// 每次操作的耗时，单位纳秒。所有线程的记录合在一起。
     pub latency_nanos: Histogram<u64>,
     /// 点查负载中查到值的次数；范围扫描中读到的记录总数；写负载为 0。
@@ -70,6 +85,11 @@ pub struct WorkloadResult {
 impl WorkloadResult {
     pub fn ops_per_second(&self) -> f64 {
         self.ops as f64 / self.elapsed.as_secs_f64()
+    }
+
+    /// 计时期间平均同时用了几个核：CPU 时间除以墙钟时间。
+    pub fn cores_used(&self) -> f64 {
+        self.cpu.as_secs_f64() / self.elapsed.as_secs_f64()
     }
 }
 
@@ -94,11 +114,11 @@ struct ThreadResult {
 /// 把一种负载的操作分给各个线程。
 fn plan_threads(workload: Workload, config: &Config) -> Vec<ThreadPlan> {
     let base_seed = config.seed.wrapping_add(workload.seed_offset());
-    // compaction 只做一次，不分给多个线程。
-    let threads = if workload == Workload::Compact {
-        1
-    } else {
-        config.threads as u64
+    // compaction 只做一次，不分给多个线程；idle 没有操作，不起工作线程。
+    let threads = match workload {
+        Workload::Compact => 1,
+        Workload::Idle => 0,
+        _ => config.threads as u64,
     };
     let total_ops = config.total_ops(workload);
 
@@ -147,13 +167,14 @@ pub fn run_workload(target: &dyn KvTarget, workload: Workload, config: &Config) 
     let key_count = config.num;
     let scan_length = config.scan_length;
     let batch_size = config.batch_size;
+    let hot_spot = HotSpot::new(config.num, config.hot_key_percent, config.hot_op_percent);
 
     // 起跑线：各工作线程加上发令的主线程，到齐后一起放行。
     let start_line = Barrier::new(plans.len() + 1);
 
     let stats_before = target.stats();
 
-    let (thread_results, elapsed) = thread::scope(|scope| {
+    let (thread_results, elapsed, cpu, threads) = thread::scope(|scope| {
         let mut handles = Vec::new();
         for plan in plans {
             let value = &value;
@@ -166,6 +187,7 @@ pub fn run_workload(target: &dyn KvTarget, workload: Workload, config: &Config) 
                     key_count,
                     scan_length,
                     batch_size,
+                    hot_spot,
                     value,
                     start_line,
                 )
@@ -175,18 +197,29 @@ pub fn run_workload(target: &dyn KvTarget, workload: Workload, config: &Config) 
 
         start_line.wait();
         let started = Instant::now();
+        let cpu_started = cpu_time();
+        // idle 没有工作线程：主线程自己等够时间，这段时间就是它的耗时。
+        if workload == Workload::Idle {
+            thread::sleep(config.idle);
+        }
 
         let mut thread_results = Vec::new();
         for handle in handles {
             thread_results.push(handle.join().unwrap());
         }
-        (thread_results, started.elapsed())
+        let elapsed = started.elapsed();
+        let cpu = cpu_time() - cpu_started;
+        // 工作线程都 join 过、已经退出，这时数到的是被测对象的后台线程加主线程。
+        let threads = thread_count();
+        (thread_results, elapsed, cpu, threads)
     });
 
     // 计时已经结束：等后台工作做完再读计数器。
     let drain_started = Instant::now();
+    let drain_cpu_started = cpu_time();
     target.wait_for_background();
     let drain = drain_started.elapsed();
+    let drain_cpu = cpu_time() - drain_cpu_started;
 
     let stats_after = target.stats();
     let sst_layout = target.sst_layout();
@@ -211,6 +244,9 @@ pub fn run_workload(target: &dyn KvTarget, workload: Workload, config: &Config) 
         ops: config.total_ops(workload),
         elapsed,
         drain,
+        cpu,
+        drain_cpu,
+        threads,
         latency_nanos,
         found,
         user_bytes,
@@ -244,6 +280,7 @@ fn run_thread(
     key_count: u64,
     scan_length: usize,
     batch_size: usize,
+    hot_spot: HotSpot,
     value: &[u8],
     start_line: &Barrier,
 ) -> ThreadResult {
@@ -299,6 +336,18 @@ fn run_thread(
                 }
             }
         }
+        Workload::ReadHot => {
+            for _ in 0..plan.ops {
+                let index = hot_spot.pick(&mut rng);
+                let key = existing_key(index);
+                let op_started = Instant::now();
+                let result = target.get(&key);
+                record(&mut latency_nanos, op_started.elapsed());
+                if result.is_some() {
+                    found += 1;
+                }
+            }
+        }
         Workload::ReadMissing => {
             for _ in 0..plan.ops {
                 let index = rng.below(key_count);
@@ -326,6 +375,7 @@ fn run_thread(
             target.compact();
             record(&mut latency_nanos, op_started.elapsed());
         }
+        Workload::Idle => unreachable!("idle 负载不起工作线程"),
     }
 
     ThreadResult {
@@ -360,6 +410,9 @@ mod tests {
             threads: 1,
             scan_length: 10,
             batch_size: 1,
+            hot_key_percent: 10,
+            hot_op_percent: 90,
+            idle: Duration::from_millis(50),
         }
     }
 
@@ -417,6 +470,52 @@ mod tests {
         }
         // 2000 以上的编号从未写过。
         assert!(target.get(&existing_key(config.num)).is_none());
+    }
+
+    // readhot 只读存在的 key：每次都查到；没有写入。
+    #[test]
+    fn readhot_finds_every_key_it_reads() {
+        let target = BTreeMapTarget::new();
+        let config = threaded_config(3);
+        run_workload(&target, Workload::FillRandom, &config);
+
+        let result = run_workload(&target, Workload::ReadHot, &config);
+
+        assert_eq!(result.ops, 1000);
+        assert_eq!(result.latency_nanos.len(), 1000);
+        assert_eq!(result.found, 1000);
+        assert_eq!(result.user_bytes, 0);
+    }
+
+    // idle 不起工作线程、没有操作；耗时就是等的时间。
+    #[test]
+    fn idle_waits_without_operations() {
+        let target = BTreeMapTarget::new();
+        let config = threaded_config(4);
+
+        let plans = plan_threads(Workload::Idle, &config);
+        let result = run_workload(&target, Workload::Idle, &config);
+
+        assert!(plans.is_empty());
+        assert_eq!(result.ops, 0);
+        assert_eq!(result.latency_nanos.len(), 0);
+        assert!(result.elapsed >= config.idle);
+    }
+
+    // 读负载要花 CPU；内存基线没有后台线程，结束时只剩主线程与测试框架的线程。
+    #[test]
+    fn results_record_cpu_and_threads() {
+        let target = BTreeMapTarget::new();
+        let config = threaded_config(2);
+        run_workload(&target, Workload::FillRandom, &config);
+
+        let result = run_workload(&target, Workload::ReadRandom, &config);
+
+        assert!(result.cpu > Duration::ZERO);
+        assert!(result.cores_used() > 0.0);
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(result.threads.unwrap() >= 1);
+        }
     }
 
     // compact 只执行一次，线程数设多少都只用一个线程。
