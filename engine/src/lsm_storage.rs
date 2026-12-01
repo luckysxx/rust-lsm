@@ -199,7 +199,9 @@ impl LsmStorage {
                 }
                 other => other,
             })?;
-            let sst = SsTable::open(id, block_cache.clone(), file)?.with_stats(Arc::clone(&stats));
+            // TODO(1a-2)：manifest 记下 FileMeta 之后改用 `SsTable::open` 核对。
+            let sst = SsTable::open_without_expected(id, block_cache.clone(), file)?
+                .with_stats(Arc::clone(&stats));
             Ok(Arc::new(sst))
         };
         let mut l0_sstables = Vec::new();

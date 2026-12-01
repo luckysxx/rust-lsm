@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use bytes::{BufMut, Bytes};
 
+use super::footer::{BlockHandle, Footer};
+use super::named_entries::{NamedEntry, encode_named_entries};
+use super::properties::Properties;
 use super::{
-    BLOOM_FALSE_POSITIVE_RATE, BlockCache, BlockMeta, Bloom, CHECKSUM_SIZE, FileObject,
-    MAX_SST_SIZE, SST_FORMAT_VERSION, SST_MAGIC, SsTable, encode_block_meta, has_checksums,
-    key_hash,
+    BLOOM_FALSE_POSITIVE_RATE, BlockCache, BlockMeta, Bloom, CHECKSUM_SIZE, FILTER_ENTRY,
+    FileObject, MAX_SST_SIZE, PROPERTIES_ENTRY, SsTable, encode_block_meta, key_hash,
 };
 use crate::block::BlockBuilder;
 use crate::error::{Error, Result};
@@ -34,8 +36,6 @@ pub struct SsTableBuilder {
     key_hashes: Vec<u32>,
     /// 每个块的目标大小。只算块本身，不算跟在后面的校验和。
     block_size: usize,
-    /// 写成哪个格式版本。总是 [`SST_FORMAT_VERSION`]，测试里可以换成旧版本。
-    format_version: u32,
 }
 
 impl SsTableBuilder {
@@ -49,31 +49,17 @@ impl SsTableBuilder {
             block_meta: Vec::new(),
             key_hashes: Vec::new(),
             block_size,
-            format_version: SST_FORMAT_VERSION,
         }
     }
 
-    /// 只在测试里用：改成按旧的格式版本写，用来造旧版本的文件。
-    #[cfg(test)]
-    pub(crate) fn with_format_version(mut self, format_version: u32) -> Self {
-        self.format_version = format_version;
-        self
-    }
-
-    /// 这个版本里一段内容后面跟着的校验和有几个字节：版本 1 没有。
-    fn checksum_size(&self) -> usize {
-        if has_checksums(self.format_version) {
-            CHECKSUM_SIZE
-        } else {
-            0
-        }
-    }
-
-    /// 版本 2 起，给 `self.data` 里从 `section_start` 到末尾的这一段接上它的校验和。
-    fn append_checksum(&mut self, section_start: usize) {
-        if has_checksums(self.format_version) {
-            let checksum = crc32fast::hash(&self.data[section_start..]);
-            self.data.put_u32(checksum);
+    /// 给 `self.data` 里从 `section_start` 到末尾的这一段接上它的校验和，
+    /// 返回这一段（连同校验和）的位置。
+    fn append_checksum(&mut self, section_start: usize) -> BlockHandle {
+        let checksum = crc32fast::hash(&self.data[section_start..]);
+        self.data.put_u32(checksum);
+        BlockHandle {
+            offset: section_start as u64,
+            len: (self.data.len() - section_start) as u64,
         }
     }
 
@@ -84,10 +70,10 @@ impl SsTableBuilder {
 
     /// 已经加入的记录编码后大约占多少字节：封口的块（连同校验和）加上正在装的块与它的校验和。
     ///
-    /// 不含索引、Bloom filter 与文件末尾的 16 字节，所以写出的文件会比它稍大。
+    /// 不含索引、Bloom filter、属性块、目录块与文件末尾的 44 字节，所以写出的文件会比它稍大。
     /// 用来判断一个文件写得够不够大、该不该换下一个。
     pub fn estimated_size(&self) -> usize {
-        self.data.len() + self.builder.encoded_size() + self.checksum_size()
+        self.data.len() + self.builder.encoded_size() + CHECKSUM_SIZE
     }
 
     /// 加入一条记录。value 为空表示墓碑，照常加入。
@@ -130,7 +116,7 @@ impl SsTableBuilder {
         }
     }
 
-    /// 把正在装的块封口：编码后接到 `data` 后面（版本 2 起再接上它的校验和），在索引里记一项，
+    /// 把正在装的块封口：编码后接到 `data` 后面，再接上它的校验和，在索引里记一项，
     /// 换上一个新的空块。
     ///
     /// 调用时正在装的块里至少要有一条记录。
@@ -159,10 +145,11 @@ impl SsTableBuilder {
 
     /// 封口并写成文件，返回这个 SST。`id` 是文件的编号，`path` 是文件的路径。
     ///
+    /// 写之前向操作系统要一个新的唯一 ID，连同编号与现在的时间记进属性块。
     /// 至少要加入过一条记录。
     ///
     /// - 整个文件超过 [`MAX_SST_SIZE`] 字节：[`Error::InvalidArgument`]，不创建文件。
-    /// - 写文件失败：[`Error::Io`]。
+    /// - 要随机数或写文件失败：[`Error::Io`]。
     pub fn build(
         mut self,
         id: usize,
@@ -177,24 +164,39 @@ impl SsTableBuilder {
         // 最后一个块还没有封口。
         self.finish_block();
 
-        // 数据块之后依次是索引、filter（版本 2 起各跟着校验和）、末尾固定的 16 个字节。
+        // 数据块之后依次是索引、filter、属性块、目录块，各跟着校验和，最后是 44 字节的末尾。
         // 每一段的起点都要在接上这一段之前取；校验和只算这一段，不算前面已经攒下的字节。
         let block_meta_start = self.data.len();
         encode_block_meta(&self.block_meta, &mut self.data);
-        self.append_checksum(block_meta_start);
+        let index_handle = self.append_checksum(block_meta_start);
 
         let bloom_start = self.data.len();
         let bits_per_key = Bloom::bits_per_key(BLOOM_FALSE_POSITIVE_RATE);
         let bloom = Bloom::build(&self.key_hashes, bits_per_key);
         bloom.encode(&mut self.data);
-        self.append_checksum(bloom_start);
+        let filter_handle = self.append_checksum(bloom_start);
 
-        self.data.put_u32(block_meta_start as u32);
-        self.data.put_u32(bloom_start as u32);
-        self.data.put_u32(self.format_version);
-        self.data.put_u32(SST_MAGIC);
+        let properties = Properties::for_new_file(id as u64)?;
+        let properties_start = self.data.len();
+        encode_named_entries(&properties.to_entries(), &mut self.data);
+        let properties_handle = self.append_checksum(properties_start);
 
-        // 文件超过上限时，上面几处 `as u32` 已经把起点截断了，写出去的文件打不开。
+        // 目录：名字按字节序排（lsm.filter < lsm.properties）。
+        let directory_entries = [
+            NamedEntry::required(FILTER_ENTRY, encoded_handle(filter_handle)),
+            NamedEntry::required(PROPERTIES_ENTRY, encoded_handle(properties_handle)),
+        ];
+        let directory_start = self.data.len();
+        encode_named_entries(&directory_entries, &mut self.data);
+        let directory_handle = self.append_checksum(directory_start);
+
+        let footer = Footer {
+            directory: directory_handle,
+            index: index_handle,
+        };
+        footer.encode(&mut self.data);
+
+        // 文件超过上限时，索引里块的起点已经被 `as u32` 截断了，写出去的文件打不开。
         // 在创建文件之前拒绝，目录里不会留下坏文件。
         check_sst_size(self.data.len())?;
         let file = FileObject::create(path, &self.data)?;
@@ -209,11 +211,18 @@ impl SsTableBuilder {
             first_key,
             last_key,
             bloom,
-            format_version: self.format_version,
+            properties,
             block_cache,
             stats: None,
         })
     }
+}
+
+/// 一个位置编码成的 16 个字节，作为目录项的值。
+fn encoded_handle(handle: BlockHandle) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(BlockHandle::ENCODED_SIZE);
+    handle.encode(&mut bytes);
+    bytes
 }
 
 /// 编码好的 SST 有 `size` 字节，能不能写成文件：超过 [`MAX_SST_SIZE`] 时返回
@@ -233,6 +242,8 @@ mod tests {
     use crate::block::{Block, BlockIterator};
     use crate::error::Error;
     use crate::iterators::vec_iterator::collect_all;
+    use crate::table::SST_FORMAT_VERSION;
+    use crate::table::footer::FOOTER_SIZE;
     use crate::table::verify_checksum;
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -275,14 +286,33 @@ mod tests {
 
     // ---------- 第 2 步之一：add 与 finish_block ----------
 
-    // 文件的内容逐字节确定：两个数据块、索引、filter，每一段后面跟着只算这一段的校验和，
-    // 最后是末尾的 16 个字节。filter 的内容由 bloom.rs 的测试管，这里只确认它放在索引之后、
-    // 由两个 key 做成。
+    /// 按文档手工拼出"名字 → 值"的一项：名字长度、名字、标记、值的长度、值。
+    fn named_entry_bytes(name: &str, flags: u8, value: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(flags);
+        bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(value);
+        bytes
+    }
+
+    /// 一个位置：起点与长度各 8 字节。
+    fn handle_bytes(offset: u64, len: u64) -> Vec<u8> {
+        let mut bytes = offset.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes
+    }
+
+    // 文件的内容逐字节确定：两个数据块、索引、filter、属性块、目录块，每一段后面跟着只算
+    // 这一段的校验和，最后是末尾的 44 个字节。filter 的内容由 bloom.rs 的测试管；属性块里的
+    // 唯一 ID 与时间每次不同，取自返回的 SST，其余字节都按文档手工拼出。
     #[test]
     fn file_layout_is_exact() {
         let dir = tempfile::tempdir().unwrap();
         // 一条记录编码成块是 12 字节；目标大小 16 放不下第二条，所以每块一条。
-        let (_sst, bytes) = build_sst(&dir, 16, &[("a", "1"), ("b", "2")]);
+        let (sst, bytes) = build_sst(&dir, 16, &[("a", "1"), ("b", "2")]);
+        let properties = *sst.properties();
 
         // 两个 key 的 filter：64 位，即 8 个字节，加上 1 字节的 k，共 9 字节。
         let mut expected_bloom = Vec::new();
@@ -308,58 +338,53 @@ mod tests {
             // 第 1 项：起点 16，首 key "b"，末 key "b"
             0, 0, 0, 16,   0, 1, b'b',   0, 1, b'b',
         ];
+        // 属性块：3 项，名字按字节序，全部标"必须认得"。
+        let mut properties_block = vec![0, 0, 0, 3];
+        for (name, value) in [
+            (
+                "lsm.created_at",
+                properties.created_at_millis.to_be_bytes().to_vec(),
+            ),
+            ("lsm.file_number", 1u64.to_be_bytes().to_vec()),
+            ("lsm.unique_id", properties.unique_id.to_be_bytes().to_vec()),
+        ] {
+            properties_block.extend_from_slice(&named_entry_bytes(name, 1, &value));
+        }
+        assert_eq!(properties_block.len(), 99);
+        // 目录：filter 在 [60, 73)，属性块在 [73, 176)（各连同 4 字节的校验和）。
+        let mut directory = vec![0, 0, 0, 2];
+        directory.extend_from_slice(&named_entry_bytes("lsm.filter", 1, &handle_bytes(60, 13)));
+        directory.extend_from_slice(&named_entry_bytes(
+            "lsm.properties",
+            1,
+            &handle_bytes(73, 103),
+        ));
+        assert_eq!(directory.len(), 74);
+
         let mut expected = Vec::new();
-        // 块 0 占 [0, 12)，校验和 [12, 16)；块 1 占 [16, 28)，校验和 [28, 32)。
-        for section in [block_0, block_1] {
+        // 块 0 占 [0, 12)，校验和 [12, 16)；块 1 占 [16, 28)，校验和 [28, 32)；
+        // 索引 [32, 56) 加校验和到 60；filter [60, 69) 加校验和到 73；
+        // 属性块 [73, 172) 加校验和到 176；目录 [176, 250) 加校验和到 254。
+        for section in [
+            block_0,
+            block_1,
+            block_meta,
+            &expected_bloom[..],
+            &properties_block[..],
+            &directory[..],
+        ] {
             expected.extend_from_slice(section);
             expected.extend_from_slice(&crc32fast::hash(section).to_be_bytes());
         }
-        // 索引占 [32, 56)，校验和 [56, 60)；filter 占 [60, 69)，校验和 [69, 73)。
-        for section in [block_meta, &expected_bloom[..]] {
-            expected.extend_from_slice(section);
-            expected.extend_from_slice(&crc32fast::hash(section).to_be_bytes());
-        }
-        #[rustfmt::skip]
-        expected.extend_from_slice(&[
-            // 索引的起点 32，filter 的起点 60，版本号 2
-            0, 0, 0, 32,   0, 0, 0, 60,   0, 0, 0, 2,
-            // 魔数 "LSM1"
-            b'L', b'S', b'M', b'1',
-        ]);
-        assert_eq!(bytes, expected);
-    }
+        assert_eq!(expected.len(), 254);
+        // 末尾：目录 (176, 78)、索引 (32, 28)、前 32 字节的 crc32、版本号 3、魔数 "LSM1"。
+        let mut handles = handle_bytes(176, 78);
+        handles.extend_from_slice(&handle_bytes(32, 28));
+        expected.extend_from_slice(&handles);
+        expected.extend_from_slice(&crc32fast::hash(&handles).to_be_bytes());
+        expected.extend_from_slice(&[0, 0, 0, 3]);
+        expected.extend_from_slice(b"LSM1");
 
-    // 按版本 1 写：没有校验和，其余与版本 2 相同。用来造旧版本的文件。
-    #[test]
-    fn version_1_layout_has_no_checksums() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("1.sst");
-        let mut builder = SsTableBuilder::new(16).with_format_version(1);
-        builder.add(b"a", b"1");
-        builder.add(b"b", b"2");
-        builder.build(1, None, &path).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-
-        let mut expected_bloom = Vec::new();
-        Bloom::build(&[key_hash(b"a"), key_hash(b"b")], 10).encode(&mut expected_bloom);
-        #[rustfmt::skip]
-        let mut expected: Vec<u8> = vec![
-            // 块 0 占 [0, 12)，块 1 占 [12, 24)
-            0, 0, 0, 1, b'a', 0, 1, b'1',   0, 0,   0, 1,
-            0, 0, 0, 1, b'b', 0, 1, b'2',   0, 0,   0, 1,
-            // 索引从 24 开始：块数 2，第 0 项起点 0，第 1 项起点 12
-            0, 0, 0, 2,
-            0, 0, 0, 0,   0, 1, b'a',   0, 1, b'a',
-            0, 0, 0, 12,   0, 1, b'b',   0, 1, b'b',
-        ];
-        // filter 从 48 开始。
-        expected.extend_from_slice(&expected_bloom);
-        #[rustfmt::skip]
-        expected.extend_from_slice(&[
-            // 索引的起点 24，filter 的起点 48，版本号 1
-            0, 0, 0, 24,   0, 0, 0, 48,   0, 0, 0, 1,
-            b'L', b'S', b'M', b'1',
-        ]);
         assert_eq!(bytes, expected);
     }
 
@@ -495,7 +520,7 @@ mod tests {
 
     // ---------- 第 2 步之二：build ----------
 
-    // 文件的最后 16 字节依次是索引的起点、filter 的起点、版本号、魔数。
+    // 文件的最后 44 字节是末尾：它指向的索引就是 SST 记下的索引起点，版本号是当前这一版。
     #[test]
     fn file_ends_with_footer() {
         let dir = tempfile::tempdir().unwrap();
@@ -507,14 +532,12 @@ mod tests {
         let (sst, bytes) = build_sst(&dir, 256, &borrowed);
 
         let len = bytes.len();
-        let read_u32_at = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let footer = Footer::decode(&bytes[len - FOOTER_SIZE..]).unwrap();
         assert_eq!(&bytes[len - 4..], b"LSM1");
-        assert_eq!(read_u32_at(len - 8), SST_FORMAT_VERSION);
-        let meta_offset = read_u32_at(len - 16);
-        assert_eq!(meta_offset as usize, sst.block_meta_start());
-        // filter 从索引之后开始，连同 4 字节的校验和，到末尾的 16 字节之前为止。
-        let bloom_offset = read_u32_at(len - 12) as usize;
-        assert_eq!(len - 16 - bloom_offset, sst.bloom().encoded_len() + 4);
+        assert_eq!(&bytes[len - 8..len - 4], &SST_FORMAT_VERSION.to_be_bytes());
+        assert_eq!(footer.index.offset as usize, sst.block_meta_start());
+        // 目录块紧挨在末尾之前。
+        assert_eq!(footer.directory.end().unwrap() as usize, len - FOOTER_SIZE);
         // 索引紧跟在数据块后面，开头是块数。
         let block_count = u32::from_be_bytes(
             bytes[sst.block_meta_start()..sst.block_meta_start() + 4]
@@ -522,6 +545,25 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(block_count as usize, sst.block_count());
+    }
+
+    // 每次写出的文件拿到不同的唯一 ID；编号记进属性块。
+    #[test]
+    fn each_built_file_gets_a_fresh_unique_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        for number in 1..=3 {
+            let mut builder = SsTableBuilder::new(4096);
+            builder.add(b"k", b"v");
+            let path = dir.path().join(format!("{number}.sst"));
+            let sst = builder.build(number, None, &path).unwrap();
+            assert_eq!(sst.properties().file_number, number as u64);
+            ids.push(sst.unique_id());
+        }
+
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+        assert_ne!(ids[0], ids[2]);
     }
 
     // 加入的每个 key 都进了 filter，跨块的也一样。

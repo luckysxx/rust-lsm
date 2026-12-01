@@ -199,6 +199,7 @@ dependencies = [
  "bytes",
  "crc32fast",
  "crossbeam-skiplist",
+ "getrandom",
  "moka",
  "serde",
  "serde_json",

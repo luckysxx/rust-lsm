@@ -434,7 +434,7 @@ mod tests {
         let mut records = Vec::new();
         for (index, name) in sst_file_names(dir).iter().enumerate() {
             let file = FileObject::open(&dir.join(name)).unwrap();
-            let sst = Arc::new(SsTable::open(index, None, file).unwrap());
+            let sst = Arc::new(SsTable::open_without_expected(index, None, file).unwrap());
             let mut iter = SsTableIterator::new_and_seek_to_first(sst).unwrap();
             records.extend(collect_all(&mut iter));
         }

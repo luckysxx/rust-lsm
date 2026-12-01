@@ -1,43 +1,50 @@
-//! SST：磁盘上的一个有序文件，由很多数据块、一份索引和一个 Bloom filter 组成，写完之后不再修改。
+//! SST：磁盘上的一个有序文件，由很多数据块、一份索引、一个 Bloom filter、一个属性块和
+//! 一个目录块组成，写完之后不再修改。
 //!
-//! 文件的样子（版本 2，所有整数都是大端）：
+//! 文件的样子（版本 3，所有整数都是大端）：
 //!
 //! ```text
-//! ┌──────┬─────┬──────┬─────┬───┬──────┬─────┬────────┬─────┬────────────┬──────────────┬───────┬──────┐
-//! │ 块 0 │ crc │ 块 1 │ crc │ … │ 索引 │ crc │ filter │ crc │ 索引的起点 │ filter 的起点 │ 版本号 │ 魔数 │
-//! └──────┴─────┴──────┴─────┴───┴──────┴─────┴────────┴─────┴────────────┴──────────────┴───────┴──────┘
-//!   数据块与它的校验和，一个接一个  每块一项     见 bloom.rs     4 字节        4 字节        4 字节  4 字节
+//! ┌──────┬─────┬───┬──────┬─────┬────────┬─────┬────────┬─────┬────────┬─────┬──────────┐
+//! │ 块 0 │ crc │ … │ 索引  │ crc │ filter │ crc │ 属性块  │ crc │ 目录块  │ crc │ 末尾 44 B │
+//! └──────┴─────┴───┴──────┴─────┴────────┴─────┴────────┴─────┴────────┴─────┴──────────┘
 //!
 //! 索引：      块数（4 字节）│ 第 0 项 │ 第 1 项 │ …
 //! 索引的一项： 块的起点（4 字节）│ 首 key 长度（2 字节）│ 首 key │ 末 key 长度（2 字节）│ 末 key
 //! ```
 //!
-//! 与块的尾巴是同一个办法：内容在前，索引在后，最后几个字节指回索引。
-//! 块的长度不记：它等于下一个块的起点减自己的起点，最后一个块用索引的起点来减。
-//! 索引的长度也不记：它到 filter 的起点为止；filter 到末尾固定的 16 个字节为止。
-//!
-//! 每个 crc 是紧挨在它前面那一段（一个数据块、索引、filter）的 crc32，4 字节，只管那一段：
-//! 一段的范围由上面的起点划出，最后 4 个字节是校验和，前面是内容。读一段时先核对校验和，
-//! 对得上才解码。数据块各带各的校验和：读一个块只读这一段，不必读别的。
-//!
-//! 末尾的 16 个字节自己没有校验和：魔数与版本号各自核对，两个起点先检查范围，
-//! 指错了位置，切出来的那一段的校验和就对不上。
-//!
-//! 版本 1 没有这些 crc，其余相同；版本 1 的文件照样能打开，只是读出的内容不做校验。
+//! - **末尾**（见 `footer.rs`）只记目录块与索引块的位置，带自己的 crc32，最后 8 个字节是
+//!   版本号与魔数。
+//! - **目录块**是"名字 → 位置"（编码见 `named_entries.rs`）：`lsm.filter`、`lsm.properties`。
+//!   以后新加的块在这里登记一行，末尾不用变。
+//! - **属性块**是"名字 → 值"（见 `properties.rs`）：文件的唯一 ID 与来历。
+//! - 每一段（一个数据块、索引、filter、属性块、目录块）后面跟着这一段的 crc32，只管这一段：
+//!   读一个数据块只读这一段，不必读别的。
+//! - 数据块的长度不记：它等于下一个块的起点减自己的起点，最后一个块用索引的起点来减。
 //!
 //! 魔数确认"这是引擎写的 SST"，永远不变；版本号说明按哪一版格式写的，格式每改一次加一。
+//! 格式宣布稳定之前只认当前一版，旧版本的文件打开时报错。
 //!
 //! 打开文件时把索引和 filter 读进内存，数据块留在磁盘上，用到哪个读哪个。
-//! 读出来的块可以放进整个引擎共用的块缓存，下次直接从缓存里拿。
+//! 读出来的块可以放进整个引擎共用的块缓存，下次直接从缓存里拿；缓存的键是
+//! `(文件的唯一 ID, 块的起点)`，跟着文件走，与文件叫什么名字、在哪个目录里无关。
 
 mod bloom;
 mod builder;
+mod footer;
 mod iterator;
+mod named_entries;
+mod properties;
 
 pub use bloom::{Bloom, key_hash};
 pub use builder::SsTableBuilder;
 pub use iterator::SsTableIterator;
 
+use footer::{BlockHandle, FOOTER_SIZE, Footer};
+use named_entries::decode_named_entries;
+pub use properties::Properties;
+
+use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::fs::File;
 use std::io::Write;
 use std::ops::Bound;
@@ -48,14 +55,19 @@ use std::sync::Arc;
 use bytes::{BufMut, Bytes};
 
 use crate::block::Block;
+use crate::codec::{read_u32, take_bytes, take_u16, take_u32};
 use crate::error::{Error, Result};
 use crate::stats::Stats;
 
-/// 块缓存：从 `(SST 编号, 块下标)` 找到解码好的块。整个引擎共用一个。
+/// 块缓存：从 `(SST 的唯一 ID, 块的起点)` 找到解码好的块。
 ///
-/// SST 写完不再修改，编号也不重复使用，所以缓存里的块永远不会过期，不需要失效。
-/// 多个线程可以同时读写；克隆它得到的是同一个缓存。
-pub type BlockCache = moka::sync::Cache<(usize, usize), Arc<Block>>;
+/// SST 写完不再修改，唯一 ID 也不会重复，所以缓存里的块永远不会过期，不需要失效。
+/// 键的后半部分用块在文件里的起点而不用"第几个数据块"：以后索引、filter 也放进缓存时，
+/// 它们同样有起点，键的形式不用变。多个线程可以同时读写；克隆它得到的是同一个缓存。
+pub type BlockCache = moka::sync::Cache<BlockCacheKey, Arc<Block>>;
+
+/// 块缓存的键：文件的唯一 ID 与块在文件里的起点。
+pub type BlockCacheKey = (u128, u64);
 
 /// 新建一个块缓存，最多放 `capacity_bytes` 字节的块。
 ///
@@ -77,26 +89,47 @@ pub fn new_block_cache(capacity_bytes: u64) -> BlockCache {
 /// 魔数不随格式改变；格式的变化记在 [`SST_FORMAT_VERSION`] 里。
 pub const SST_MAGIC: u32 = 0x4C53_4D31;
 
-/// 现在写出的 SST 的格式版本，放在魔数前面。打开时认得这一版和它之前的每一版。
+/// 现在写出的 SST 的格式版本，放在魔数前面。格式宣布稳定之前，打开时只认这一版。
 ///
 /// - 版本 1：数据块、索引、Bloom filter。
 /// - 版本 2：数据块、索引、filter 后面各跟一个 crc32（L15）。
-pub const SST_FORMAT_VERSION: u32 = 2;
+/// - 版本 3：加属性块（唯一 ID 与来历）与目录块，末尾改成 44 字节、带 crc32（R02）。
+pub const SST_FORMAT_VERSION: u32 = 3;
 
-/// 认得的最老的格式版本。
-const OLDEST_SST_FORMAT_VERSION: u32 = 1;
-
-/// 版本 2 起每一段后面的校验和：crc32，4 字节。
+/// 每一段后面的校验和：crc32，4 字节。
 const CHECKSUM_SIZE: usize = 4;
+
+/// 目录块里登记 filter 的名字。
+const FILTER_ENTRY: &str = "lsm.filter";
+/// 目录块里登记属性块的名字。
+const PROPERTIES_ENTRY: &str = "lsm.properties";
+/// 本引擎认得的目录项，按字节序排好。
+const KNOWN_DIRECTORY_ENTRIES: [&str; 2] = [FILTER_ENTRY, PROPERTIES_ENTRY];
 
 /// 写 SST 时 Bloom filter 的目标误判率。
 pub const BLOOM_FALSE_POSITIVE_RATE: f64 = 0.01;
 
-/// 文件末尾固定的部分有多长：索引的起点、filter 的起点、版本号、魔数，各 4 字节。
-const FOOTER_SIZE: usize = 16;
-
-/// 一个 SST 最多多少字节。索引里块的起点、末尾的两个起点都是 4 字节，文件再大就记不下。
+/// 一个 SST 最多多少字节。索引里块的起点是 4 字节，文件再大就记不下。
+/// （目录块与末尾里的位置是 8 字节，放开这个上限时只需改索引。）
 pub const MAX_SST_SIZE: usize = u32::MAX as usize;
+
+/// 一个 SST 的元数据：manifest 给每个文件记一份，打开文件时与文件本身逐项核对。
+///
+/// 以后不打开文件也要做的决定（合并挑哪些文件、文件与查询范围有没有交集）靠的就是它，
+/// 需要更多信息时往这里加字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMeta {
+    /// 文件的编号，决定文件名。
+    pub id: usize,
+    /// 写文件时生成的唯一 ID（属性 `lsm.unique_id`），块缓存的键用它。
+    pub unique_id: u128,
+    /// 文件的长度，字节。
+    pub size: u64,
+    /// 文件里最小的 key。
+    pub first_key: Bytes,
+    /// 文件里最大的 key。
+    pub last_key: Bytes,
+}
 
 /// 索引里的一项：一个数据块在文件的哪里，装着哪个范围的 key。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,15 +159,16 @@ fn encode_block_meta(block_meta: &[BlockMeta], buf: &mut Vec<u8>) {
 /// 字节不符合格式（被截断、长度对不上、后面有多余的内容）时返回 [`Error::Corruption`]。
 fn decode_block_meta(mut buf: &[u8]) -> Result<Vec<BlockMeta>> {
     // `buf` 是"还没读的字节"。下面每读一段，就把它从前面切掉一段。
-    let block_count = take_u32(&mut buf)? as usize;
+    let what = "SST 文件：索引";
+    let block_count = take_u32(&mut buf, what)? as usize;
 
     let mut block_meta = Vec::new();
     for _ in 0..block_count {
-        let offset = take_u32(&mut buf)? as usize;
-        let first_key_len = take_u16(&mut buf)? as usize;
-        let first_key = take_bytes(&mut buf, first_key_len)?;
-        let last_key_len = take_u16(&mut buf)? as usize;
-        let last_key = take_bytes(&mut buf, last_key_len)?;
+        let offset = take_u32(&mut buf, what)? as usize;
+        let first_key_len = take_u16(&mut buf, what)? as usize;
+        let first_key = take_bytes(&mut buf, first_key_len, what)?;
+        let last_key_len = take_u16(&mut buf, what)? as usize;
+        let last_key = take_bytes(&mut buf, last_key_len, what)?;
         block_meta.push(BlockMeta {
             offset,
             first_key: Bytes::copy_from_slice(first_key),
@@ -146,33 +180,6 @@ fn decode_block_meta(mut buf: &[u8]) -> Result<Vec<BlockMeta>> {
         return Err(corrupt_sst("索引后面有多余的字节"));
     }
     Ok(block_meta)
-}
-
-/// 从 `buf` 的开头取走 `len` 个字节，`buf` 随之缩短；不够时返回错误。
-fn take_bytes<'a>(buf: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
-    if buf.len() < len {
-        return Err(corrupt_sst("索引被截断"));
-    }
-    let (taken, rest) = buf.split_at(len);
-    *buf = rest;
-    Ok(taken)
-}
-
-/// 从 `buf` 的开头取走一个 2 字节的整数。
-fn take_u16(buf: &mut &[u8]) -> Result<u16> {
-    let bytes = take_bytes(buf, 2)?;
-    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-}
-
-/// 从 `buf` 的开头取走一个 4 字节的整数。
-fn take_u32(buf: &mut &[u8]) -> Result<u32> {
-    let bytes = take_bytes(buf, 4)?;
-    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-/// 读出 `bytes[at..at + 4]` 这 4 个字节表示的整数（大端）。
-fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 /// 检查读回来的索引是否自洽：至少有一个块；第一个块从 0 开始；起点严格递增；
@@ -202,11 +209,6 @@ fn check_block_meta(block_meta: &[BlockMeta], block_meta_start: usize) -> Result
         }
     }
     Ok(())
-}
-
-/// 这个版本的文件里，每一段后面有没有校验和。
-fn has_checksums(format_version: u32) -> bool {
-    format_version >= 2
 }
 
 /// 把一段"内容 + 4 字节 crc32"切开并核对，返回内容。`what` 说明是哪一段，写进错误信息。
@@ -292,8 +294,8 @@ pub struct SsTable {
     last_key: Bytes,
     /// 文件里全部 key 的 Bloom filter。
     bloom: Bloom,
-    /// 文件的格式版本：决定读块时有没有校验和要核对。
-    format_version: u32,
+    /// 属性块里记的内容：唯一 ID（块缓存的键用它）与来历。
+    properties: Properties,
     /// 读块时先查的缓存。`None` 表示不用缓存，每次都从文件读。
     block_cache: Option<Arc<BlockCache>>,
     /// 从文件读出一个块，就在这里记一次。`None` 表示不记。
@@ -301,51 +303,67 @@ pub struct SsTable {
 }
 
 impl SsTable {
-    /// 打开一个已有的 SST 文件：从尾部读回索引和 Bloom filter，数据块留在磁盘上。
+    /// 打开一个已有的 SST 文件，并与 manifest 记下的元数据 `expected` 逐项核对。
     ///
-    /// 读块时先查 `block_cache`；给 `None` 就不用缓存。
-    /// 版本 2 起，索引与 filter 先核对校验和再解码。文件不符合格式（包括不认得的版本号、
-    /// 校验和对不上）时返回 [`Error::Corruption`]，读文件失败时返回 [`Error::Io`]。
-    pub fn open(id: usize, block_cache: Option<Arc<BlockCache>>, file: FileObject) -> Result<Self> {
-        // 从文件的尾巴倒着找。末尾固定的 16 个字节：索引的起点、filter 的起点、版本号、魔数。
-        // 先确认文件够长，再做减法：无符号数相减不能得到负数。
+    /// 从尾部读回末尾、目录块、索引、Bloom filter 与属性块，数据块留在磁盘上；读块时先查
+    /// `block_cache`，给 `None` 就不用缓存。每一段先核对校验和再解码。
+    ///
+    /// 文件不符合格式（包括不是当前的格式版本、校验和对不上），或者与 `expected` 对不上
+    /// （另一个文件顶着这个名字），返回 [`Error::Corruption`]；读文件失败时返回 [`Error::Io`]。
+    pub fn open(
+        expected: &FileMeta,
+        block_cache: Option<Arc<BlockCache>>,
+        file: FileObject,
+    ) -> Result<Self> {
+        let sst = Self::open_unverified(expected.id, block_cache, file)?;
+        verify_file_meta(expected, &sst.meta())?;
+        Ok(sst)
+    }
+
+    /// 打开一个已有的 SST 文件，只核对文件自身的格式，不与 manifest 比。
+    ///
+    /// 给不经过 manifest、直接读目录里文件的工具与测试用。引擎打开数据库时一律用
+    /// [`SsTable::open`]：只有它能发现另一个文件顶着这个名字。
+    pub fn open_without_expected(
+        id: usize,
+        block_cache: Option<Arc<BlockCache>>,
+        file: FileObject,
+    ) -> Result<Self> {
+        Self::open_unverified(id, block_cache, file)
+    }
+
+    /// 读回文件里的各段并核对格式，`id` 是文件的编号。不与任何期望的元数据比。
+    fn open_unverified(
+        id: usize,
+        block_cache: Option<Arc<BlockCache>>,
+        file: FileObject,
+    ) -> Result<Self> {
+        // 末尾：文件最后固定的 44 个字节。先确认文件够长，再做减法：无符号数相减不能得到负数。
         let file_size = file.size();
         if file_size < FOOTER_SIZE {
-            return Err(corrupt_sst("文件太短，放不下末尾的 16 个字节"));
+            return Err(corrupt_sst("文件太短，放不下末尾的 44 个字节"));
         }
         let footer_start = file_size - FOOTER_SIZE;
-        let footer = file.read(footer_start, FOOTER_SIZE)?;
-        let block_meta_start = read_u32(&footer, 0) as usize;
-        let bloom_start = read_u32(&footer, 4) as usize;
-        let format_version = read_u32(&footer, 8);
-        let sst_magic = read_u32(&footer, 12);
+        let footer = Footer::decode(&file.read(footer_start, FOOTER_SIZE)?)?;
 
-        // 先认魔数，再认版本：魔数不对说明根本不是 SST，版本不对说明是别的版本写的 SST。
-        if sst_magic != SST_MAGIC {
-            return Err(corrupt_sst("末尾的魔数不对，这不是引擎写的 SST"));
-        }
-        if !(OLDEST_SST_FORMAT_VERSION..=SST_FORMAT_VERSION).contains(&format_version) {
-            return Err(corrupt_sst(&format!(
-                "格式版本是 {format_version}，只认得版本 {OLDEST_SST_FORMAT_VERSION} 到 {SST_FORMAT_VERSION}"
-            )));
-        }
-        if block_meta_start > bloom_start || bloom_start > footer_start {
-            return Err(corrupt_sst("索引或 filter 的起点超出了范围"));
-        }
+        // 目录块：按名字找到 filter 与属性块。
+        let raw_directory = read_section(&file, footer.directory, footer_start, "目录块")?;
+        let directory = decode_named_entries(&raw_directory, &KNOWN_DIRECTORY_ENTRIES, "目录块")?;
+        let filter_handle = directory_handle(&directory, FILTER_ENTRY)?;
+        let properties_handle = directory_handle(&directory, PROPERTIES_ENTRY)?;
 
-        // 索引占 [block_meta_start, bloom_start)，filter 占 [bloom_start, footer_start)。
-        // 两段紧挨着，一次读出来再切开。
-        let raw_meta_len = footer_start - block_meta_start;
-        let raw_meta = file.read(block_meta_start, raw_meta_len)?;
-        let (mut raw_block_meta, mut raw_bloom) = raw_meta.split_at(bloom_start - block_meta_start);
-        if has_checksums(format_version) {
-            raw_block_meta = verify_checksum(raw_block_meta, "索引")?;
-            raw_bloom = verify_checksum(raw_bloom, "Bloom filter")?;
-        }
-
-        let block_meta = decode_block_meta(raw_block_meta)?;
+        // 索引：它的起点也是数据区的终点。
+        let block_meta_start = footer.index.offset as usize;
+        let raw_block_meta = read_section(&file, footer.index, footer_start, "索引")?;
+        let block_meta = decode_block_meta(&raw_block_meta)?;
         check_block_meta(&block_meta, block_meta_start)?;
-        let bloom = Bloom::decode(raw_bloom)?;
+
+        let raw_bloom = read_section(&file, filter_handle, footer_start, "Bloom filter")?;
+        let bloom = Bloom::decode(&raw_bloom)?;
+
+        let raw_properties = read_section(&file, properties_handle, footer_start, "属性块")?;
+        let property_entries = decode_named_entries(&raw_properties, &properties::KNOWN, "属性块")?;
+        let properties = Properties::from_entries(&property_entries)?;
 
         let first_key = block_meta[0].first_key.clone();
         let last_key = block_meta[block_meta.len() - 1].last_key.clone();
@@ -357,7 +375,7 @@ impl SsTable {
             first_key,
             last_key,
             bloom,
-            format_version,
+            properties,
             block_cache,
             stats: None,
         })
@@ -376,8 +394,10 @@ impl SsTable {
     /// 这时缓存里不放任何东西。
     pub fn read_block(&self, block_index: usize) -> Result<Arc<Block>> {
         if let Some(cache) = &self.block_cache {
-            // 只用块下标不够：每个文件都有第 0 块。
-            let key = (self.id, block_index);
+            // 只用块的起点不够：每个文件都有起点为 0 的块。键里放唯一 ID 而不放编号：
+            // 各个 region 的编号各自从头数，共用一个缓存时编号会撞。
+            let block_start = self.block_meta[block_index].offset as u64;
+            let key = (self.properties.unique_id, block_start);
             if let Some(block) = cache.get(&key) {
                 return Ok(block);
             }
@@ -390,7 +410,7 @@ impl SsTable {
         self.read_block_from_file(block_index)
     }
 
-    /// 从文件里读出第 `block_index` 个数据块并解码，不经过缓存。版本 2 起先核对块的校验和。
+    /// 从文件里读出第 `block_index` 个数据块并解码，不经过缓存。先核对块的校验和。
     ///
     /// `block_index` 必须小于 `block_count()`。读文件失败或块的内容损坏时返回错误。
     fn read_block_from_file(&self, block_index: usize) -> Result<Arc<Block>> {
@@ -402,7 +422,7 @@ impl SsTable {
         );
 
         // 块占 [block_start, block_end)：终点是下一个块的起点，最后一个块到索引的起点为止。
-        // 版本 2 起这一段的最后 4 个字节是块的校验和。
+        // 这一段的最后 4 个字节是块的校验和。
         let block_start = self.block_meta[block_index].offset;
         let block_end = match self.block_meta.get(block_index + 1) {
             Some(next_meta) => next_meta.offset,
@@ -412,11 +432,7 @@ impl SsTable {
         // `read` 要的是起点和长度，不是起点和终点。
         let block_len = block_end - block_start;
         let section = self.file.read(block_start, block_len)?;
-        let encoded = if has_checksums(self.format_version) {
-            verify_checksum(&section, &format!("第 {block_index} 个数据块"))?
-        } else {
-            &section[..]
-        };
+        let encoded = verify_checksum(&section, &format!("第 {block_index} 个数据块"))?;
         let block = Block::decode(encoded)?;
         if let Some(stats) = &self.stats {
             stats.add_blocks_read(1);
@@ -518,9 +534,101 @@ impl SsTable {
         self.file.size() as u64
     }
 
-    /// 文件的格式版本。
-    pub fn format_version(&self) -> u32 {
-        self.format_version
+    /// 写文件时生成的唯一 ID。
+    pub fn unique_id(&self) -> u128 {
+        self.properties.unique_id
+    }
+
+    /// 属性块里记的内容。
+    pub fn properties(&self) -> &Properties {
+        &self.properties
+    }
+
+    /// 这个文件的元数据，manifest 记的就是它。
+    pub fn meta(&self) -> FileMeta {
+        FileMeta {
+            id: self.id,
+            unique_id: self.properties.unique_id,
+            size: self.file_size(),
+            first_key: self.first_key.clone(),
+            last_key: self.last_key.clone(),
+        }
+    }
+}
+
+/// 读出 `handle` 指的一段，核对它末尾的 crc32，返回内容。这一段必须整个在末尾之前。
+fn read_section(
+    file: &FileObject,
+    handle: BlockHandle,
+    footer_start: usize,
+    what: &str,
+) -> Result<Vec<u8>> {
+    handle.check_within(footer_start, what)?;
+    let section = file.read(handle.offset as usize, handle.len as usize)?;
+    let content = verify_checksum(&section, what)?;
+    Ok(content.to_vec())
+}
+
+/// 目录里名为 `name` 的那一段在哪。目录里没有它时返回 [`Error::Corruption`]。
+fn directory_handle(directory: &BTreeMap<String, Vec<u8>>, name: &str) -> Result<BlockHandle> {
+    let Some(value) = directory.get(name) else {
+        return Err(corrupt_sst(&format!("目录块里没有 {name}")));
+    };
+    BlockHandle::decode(value, name)
+}
+
+/// 核对从文件里读出的元数据 `actual` 与 manifest 记下的 `expected`：唯一 ID、文件大小、
+/// 最小 key、最大 key 都要相同。对不上时返回 [`Error::Corruption`]，错误信息写清是哪个文件，
+/// 并且一次列出所有对不上的项、两边各是什么：哪几项不对本身就是线索（只有大小不对多半是
+/// 文件被截断，全都不对说明根本是另一个文件）。
+///
+/// 编号不比：`actual` 的编号就是按 `expected` 的编号拼出文件名打开的，两边总是相同；
+/// 属性里记的写文件时的编号（`lsm.file_number`）也不比，文件被硬链接进别的目录后
+/// 可能换编号，它只记来历。
+fn verify_file_meta(expected: &FileMeta, actual: &FileMeta) -> Result<()> {
+    let mut mismatches = Vec::new();
+    // ID 按十六进制打印，与 manifest 里记的写法一致，方便对照。
+    let expected_unique_id = format!("{:032x}", expected.unique_id);
+    let actual_unique_id = format!("{:032x}", actual.unique_id);
+    note_mismatch(
+        &mut mismatches,
+        "ID",
+        &expected_unique_id,
+        &actual_unique_id,
+    );
+    note_mismatch(&mut mismatches, "大小", expected.size, actual.size);
+    note_mismatch(
+        &mut mismatches,
+        "最小 key",
+        &expected.first_key,
+        &actual.first_key,
+    );
+    note_mismatch(
+        &mut mismatches,
+        "最大 key",
+        &expected.last_key,
+        &actual.last_key,
+    );
+
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+    let details = mismatches.join("；");
+    Err(corrupt_sst(&format!(
+        "文件 {} 与 manifest 记的不一致：{details}",
+        expected.id
+    )))
+}
+
+/// `expected` 与 `actual` 不相等时，往 `mismatches` 里记一条"字段应当是…，实际是…"。
+fn note_mismatch<T: PartialEq + Debug>(
+    mismatches: &mut Vec<String>,
+    field: &str,
+    expected: T,
+    actual: T,
+) {
+    if expected != actual {
+        mismatches.push(format!("{field}应当是 {expected:?}，实际是 {actual:?}"));
     }
 }
 
@@ -537,13 +645,8 @@ mod tests {
     /// 各 32、32、12 字节，每块后面跟 4 字节的校验和，起点依次是 0、36、72，索引从 88 开始。
     /// 返回文件的路径。
     fn write_three_block_sst(dir: &TempDir) -> PathBuf {
-        write_three_block_sst_with_version(dir, SST_FORMAT_VERSION)
-    }
-
-    /// 与 `write_three_block_sst` 的记录相同，按给定的格式版本写。
-    fn write_three_block_sst_with_version(dir: &TempDir, format_version: u32) -> PathBuf {
         let path = dir.path().join("1.sst");
-        let mut builder = SsTableBuilder::new(32).with_format_version(format_version);
+        let mut builder = SsTableBuilder::new(32);
         for (key, value) in [
             ("a", "1"),
             ("b", "2"),
@@ -559,9 +662,14 @@ mod tests {
         path
     }
 
-    /// 打开路径上的 SST。
+    /// 打开路径上的 SST，只核对文件自身。
     fn open_sst(path: &Path) -> Result<SsTable> {
-        SsTable::open(1, None, FileObject::open(path)?)
+        SsTable::open_without_expected(1, None, FileObject::open(path)?)
+    }
+
+    /// 读出文件末尾的 44 个字节。
+    fn footer_of(bytes: &[u8]) -> Footer {
+        Footer::decode(&bytes[bytes.len() - FOOTER_SIZE..]).unwrap()
     }
 
     /// 把文件的内容换成 `bytes`，再尝试打开；应当因为内容损坏而失败。
@@ -733,7 +841,46 @@ mod tests {
 
     // ---------- 第 3 步之一：打开 ----------
 
-    // 写出去再打开，读回来的索引、首末 key、索引的起点都与写的时候一致。
+    /// 末尾之前的部分不动，换上一个新的末尾（crc32 重新算）。用来造"位置指错了"的文件：
+    /// 直接改末尾的字节会先被它自己的校验和拦下，测不到后面的检查。
+    fn with_footer(bytes: &[u8], footer: Footer) -> Vec<u8> {
+        let mut rewritten = bytes[..bytes.len() - FOOTER_SIZE].to_vec();
+        footer.encode(&mut rewritten);
+        rewritten
+    }
+
+    /// 把目录块换成 `entries`：新的目录接在旧文件的末尾之前，末尾改指向它。
+    /// 原来的 filter 与属性块的位置取自旧目录，调用方可以照抄或改掉。
+    fn with_directory(bytes: &[u8], entries: &[named_entries::NamedEntry]) -> Vec<u8> {
+        let old_footer = footer_of(bytes);
+        let mut rewritten = bytes[..bytes.len() - FOOTER_SIZE].to_vec();
+        let directory_start = rewritten.len();
+        named_entries::encode_named_entries(entries, &mut rewritten);
+        let checksum = crc32fast::hash(&rewritten[directory_start..]);
+        rewritten.put_u32(checksum);
+        let directory = BlockHandle {
+            offset: directory_start as u64,
+            len: (rewritten.len() - directory_start) as u64,
+        };
+        let footer = Footer {
+            directory,
+            index: old_footer.index,
+        };
+        footer.encode(&mut rewritten);
+        rewritten
+    }
+
+    /// 旧目录里各项的值（编码好的位置）。
+    fn directory_entries_of(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let footer = footer_of(bytes);
+        let start = footer.directory.offset as usize;
+        let end = start + footer.directory.len as usize - CHECKSUM_SIZE;
+        let directory =
+            decode_named_entries(&bytes[start..end], &KNOWN_DIRECTORY_ENTRIES, "目录块").unwrap();
+        directory.into_iter().collect()
+    }
+
+    // 写出去再打开，读回来的索引、首末 key、元数据都与写的时候一致。
     #[test]
     fn open_reads_back_what_the_builder_wrote() {
         let dir = tempfile::tempdir().unwrap();
@@ -744,7 +891,8 @@ mod tests {
         }
         let written = builder.build(7, None, &path).unwrap();
 
-        let opened = SsTable::open(7, None, FileObject::open(&path).unwrap()).unwrap();
+        let opened =
+            SsTable::open(&written.meta(), None, FileObject::open(&path).unwrap()).unwrap();
 
         assert_eq!(opened.id(), 7);
         assert_eq!(opened.block_meta(), written.block_meta());
@@ -752,6 +900,9 @@ mod tests {
         assert_eq!(opened.first_key(), b"a");
         assert_eq!(opened.last_key(), b"g");
         assert_eq!(opened.file_size(), written.file_size());
+        assert_eq!(opened.meta(), written.meta());
+        assert_eq!(opened.properties(), written.properties());
+        assert_eq!(opened.properties().file_number, 7);
     }
 
     // 索引的各项逐个核对：三个块的起点与首末 key。
@@ -779,7 +930,7 @@ mod tests {
         );
     }
 
-    // 文件短得连末尾的 16 个字节都放不下：内容损坏，而不是越界 panic。
+    // 文件短得连末尾的 44 个字节都放不下：内容损坏，而不是越界 panic。
     #[test]
     fn open_rejects_file_shorter_than_the_footer() {
         let dir = tempfile::tempdir().unwrap();
@@ -787,10 +938,9 @@ mod tests {
 
         assert_open_reports_corruption(&path, b"");
         assert_open_reports_corruption(&path, b"LSM1");
-        assert_open_reports_corruption(
-            &path,
-            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, b'L', b'S', b'M'],
-        );
+        let mut almost = vec![0u8; FOOTER_SIZE - 4];
+        almost.extend_from_slice(b"LSM1");
+        assert_open_reports_corruption(&path, &almost[1..]);
     }
 
     // 最后 4 个字节不是魔数：这不是引擎写的文件。
@@ -805,35 +955,44 @@ mod tests {
         assert_open_reports_corruption(&path, &bytes);
     }
 
-    // 末尾 16 个字节依次是索引的起点、filter 的起点、版本号、魔数；读错位置这里会发现。
+    // 各段按文档的顺序排：数据块、索引、filter、属性块、目录块、末尾，首尾相接。
     #[test]
-    fn open_reads_footer_fields_in_order() {
+    fn sections_follow_the_documented_order() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_three_block_sst(&dir);
         let bytes = std::fs::read(&path).unwrap();
-        let len = bytes.len();
-        // 索引：块数 4 字节，三项各 4 + 3 + 3 字节，共 34 字节，再加 4 字节的校验和，
-        // 所以 filter 从 126 开始。
-        assert_eq!(&bytes[len - 16..len - 12], &[0, 0, 0, 88]);
-        assert_eq!(&bytes[len - 12..len - 8], &[0, 0, 0, 126]);
-        assert_eq!(&bytes[len - 8..len - 4], &[0, 0, 0, 2]);
-        assert_eq!(&bytes[len - 4..], b"LSM1");
+        let footer = footer_of(&bytes);
+        let directory: std::collections::BTreeMap<String, Vec<u8>> =
+            directory_entries_of(&bytes).into_iter().collect();
+        let filter = BlockHandle::decode(&directory[FILTER_ENTRY], "测试").unwrap();
+        let properties = BlockHandle::decode(&directory[PROPERTIES_ENTRY], "测试").unwrap();
 
-        let sst = open_sst(&path).unwrap();
-
-        assert_eq!(sst.block_meta_start(), 88);
-        assert_eq!(sst.block_count(), 3);
+        // 索引：块数 4 字节，三项各 4 + 3 + 3 字节，共 34 字节，再加 4 字节的校验和。
+        assert_eq!(
+            footer.index,
+            BlockHandle {
+                offset: 88,
+                len: 38
+            }
+        );
+        assert_eq!(filter.offset, 126);
+        assert_eq!(properties.offset, filter.end().unwrap());
+        assert_eq!(footer.directory.offset, properties.end().unwrap());
+        assert_eq!(
+            footer.directory.end().unwrap() as usize,
+            bytes.len() - FOOTER_SIZE
+        );
     }
 
-    // 魔数对、版本号不认得：是别的版本写的 SST，拒绝打开。
+    // 魔数对、版本号不是当前这一版（包括旧的版本 1、2）：拒绝打开，错误信息说明版本。
     #[test]
-    fn open_rejects_unknown_format_version() {
+    fn open_rejects_other_format_versions() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_three_block_sst(&dir);
         let original = std::fs::read(&path).unwrap();
         let len = original.len();
 
-        for version in [0u32, SST_FORMAT_VERSION + 1, 0xffff_ffff] {
+        for version in [0u32, 1, 2, SST_FORMAT_VERSION + 1, 0xffff_ffff] {
             let mut bytes = original.clone();
             bytes[len - 8..len - 4].copy_from_slice(&version.to_be_bytes());
             std::fs::write(&path, &bytes).unwrap();
@@ -845,52 +1004,213 @@ mod tests {
         }
     }
 
-    // 索引或 filter 的起点指到了文件外面、指进了末尾的 16 个字节，或者两者顺序颠倒。
+    // 末尾里的位置被改坏：末尾自己的校验和发现。
     #[test]
-    fn open_rejects_meta_offset_out_of_range() {
+    fn open_rejects_damaged_footer_handles() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_three_block_sst(&dir);
         let original = std::fs::read(&path).unwrap();
-        let len = original.len();
-        let footer_start = (len - 16) as u32;
+        let footer_start = original.len() - FOOTER_SIZE;
 
-        let mut meta_far_beyond = original.clone();
-        meta_far_beyond[len - 16..len - 12].copy_from_slice(&[0, 0, 0xff, 0xff]);
-        assert_open_reports_corruption(&path, &meta_far_beyond);
-
-        // filter 的起点恰好比"末尾 16 字节的开头"大 1。
-        let mut bloom_just_beyond = original.clone();
-        bloom_just_beyond[len - 12..len - 8].copy_from_slice(&(footer_start + 1).to_be_bytes());
-        assert_open_reports_corruption(&path, &bloom_just_beyond);
-
-        // 索引的起点在 filter 的起点之后。
-        let mut meta_after_bloom = original.clone();
-        meta_after_bloom[len - 16..len - 12].copy_from_slice(&[0, 0, 0, 127]);
-        assert_open_reports_corruption(&path, &meta_after_bloom);
+        for at in footer_start..footer_start + 36 {
+            let mut bytes = original.clone();
+            bytes[at] ^= 0x01;
+            std::fs::write(&path, &bytes).unwrap();
+            match open_sst(&path) {
+                Err(Error::Corruption(message)) => {
+                    assert!(message.contains("末尾的校验和"), "{message}")
+                }
+                Err(other) => panic!("应当是 Corruption，实际是 {other:?}"),
+                Ok(_) => panic!("改坏第 {at} 个字节之后不应该打得开"),
+            }
+        }
     }
 
-    // 索引的起点指错了地方（指到了数据块中间）：索引解不出来。
+    // 位置的 crc32 对得上、但指到了末尾里面、文件外面，或者起点加长度溢出：拒绝。
     #[test]
-    fn open_rejects_meta_offset_pointing_into_data() {
+    fn open_rejects_handles_out_of_range() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_three_block_sst(&dir);
-        let mut bytes = std::fs::read(&path).unwrap();
-        let len = bytes.len();
-        bytes[len - 16..len - 12].copy_from_slice(&[0, 0, 0, 5]);
+        let original = std::fs::read(&path).unwrap();
+        let footer = footer_of(&original);
+        let footer_start = (original.len() - FOOTER_SIZE) as u64;
 
-        assert_open_reports_corruption(&path, &bytes);
+        let into_footer = Footer {
+            directory: BlockHandle {
+                offset: footer.directory.offset,
+                len: footer.directory.len + 1,
+            },
+            ..footer
+        };
+        let far_beyond = Footer {
+            index: BlockHandle {
+                offset: footer_start + 1000,
+                len: 10,
+            },
+            ..footer
+        };
+        let overflowing = Footer {
+            index: BlockHandle {
+                offset: u64::MAX - 1,
+                len: 10,
+            },
+            ..footer
+        };
+        for bad in [into_footer, far_beyond, overflowing] {
+            assert_open_reports_corruption(&path, &with_footer(&original, bad));
+        }
     }
 
-    // filter 坏了（它的最后一个字节 k 变成 0，k 之后是 4 字节的校验和与末尾的 16 字节）：打不开。
+    // 索引的位置指错了地方（指到了数据块中间）：这一段的校验和对不上。
+    #[test]
+    fn open_rejects_index_handle_pointing_into_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_three_block_sst(&dir);
+        let original = std::fs::read(&path).unwrap();
+        let footer = footer_of(&original);
+        let shifted = Footer {
+            index: BlockHandle {
+                offset: 5,
+                len: footer.index.len,
+            },
+            ..footer
+        };
+
+        assert_open_reports_corruption(&path, &with_footer(&original, shifted));
+    }
+
+    // filter 坏了：打不开。
     #[test]
     fn open_rejects_corrupted_bloom() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_three_block_sst(&dir);
         let mut bytes = std::fs::read(&path).unwrap();
-        let len = bytes.len();
-        bytes[len - 21] = 0;
+        bytes[126] ^= 0x01;
 
         assert_open_reports_corruption(&path, &bytes);
+    }
+
+    // 目录里缺了 filter 或属性块：拒绝。
+    #[test]
+    fn open_rejects_directory_missing_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_three_block_sst(&dir);
+        let original = std::fs::read(&path).unwrap();
+
+        for (keep, missing) in [
+            (FILTER_ENTRY, PROPERTIES_ENTRY),
+            (PROPERTIES_ENTRY, FILTER_ENTRY),
+        ] {
+            let kept: Vec<named_entries::NamedEntry> = directory_entries_of(&original)
+                .into_iter()
+                .filter(|(name, _value)| name == keep)
+                .map(|(name, value)| named_entries::NamedEntry::required(&name, value))
+                .collect();
+            std::fs::write(&path, with_directory(&original, &kept)).unwrap();
+            match open_sst(&path) {
+                Err(Error::Corruption(message)) => assert!(message.contains(missing), "{message}"),
+                Err(other) => panic!("应当是 Corruption，实际是 {other:?}"),
+                Ok(_) => panic!("目录里没有 {missing} 时不应该打得开"),
+            }
+        }
+    }
+
+    // 目录里多了一项不认得的块：没标"必须认得"就跳过，照常打开；标了就拒绝。
+    // 这是以后"旧代码读新文件"要靠的规则。
+    #[test]
+    fn unknown_directory_entries_follow_the_required_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_three_block_sst(&dir);
+        let original = std::fs::read(&path).unwrap();
+        let with_extra = |flags: u8| {
+            let mut entries: Vec<named_entries::NamedEntry> = directory_entries_of(&original)
+                .into_iter()
+                .map(|(name, value)| named_entries::NamedEntry::required(&name, value))
+                .collect();
+            // "lsm.range_del" 排在 "lsm.properties" 之后。
+            entries.push(named_entries::NamedEntry {
+                name: "lsm.range_del".to_string(),
+                flags,
+                value: vec![0; 16],
+            });
+            with_directory(&original, &entries)
+        };
+
+        std::fs::write(&path, with_extra(0)).unwrap();
+        let records = open_and_read_every_block(&path).unwrap();
+        assert_eq!(records.len(), 7);
+
+        assert_open_reports_corruption(&path, &with_extra(named_entries::REQUIRED));
+    }
+
+    // 与 manifest 记下的元数据一致：打得开。
+    #[test]
+    fn open_accepts_matching_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_three_block_sst(&dir);
+        let expected = open_sst(&path).unwrap().meta();
+
+        let sst = SsTable::open(&expected, None, FileObject::open(&path).unwrap()).unwrap();
+
+        assert_eq!(sst.meta(), expected);
+    }
+
+    // 另一个格式完好的文件顶着这个名字：唯一 ID、大小、首尾 key 任何一项对不上都拒绝，
+    // 错误信息说明是哪一项。
+    #[test]
+    fn open_rejects_a_file_that_does_not_match_the_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_three_block_sst(&dir);
+        let actual = open_sst(&path).unwrap().meta();
+
+        let wrong_id = FileMeta {
+            unique_id: actual.unique_id ^ 1,
+            ..actual.clone()
+        };
+        let wrong_size = FileMeta {
+            size: actual.size + 1,
+            ..actual.clone()
+        };
+        let wrong_first = FileMeta {
+            first_key: Bytes::from_static(b"0"),
+            ..actual.clone()
+        };
+        let wrong_last = FileMeta {
+            last_key: Bytes::from_static(b"z"),
+            ..actual.clone()
+        };
+        for (expected, field) in [
+            (wrong_id, "ID"),
+            (wrong_size, "大小"),
+            (wrong_first, "最小 key"),
+            (wrong_last, "最大 key"),
+        ] {
+            match SsTable::open(&expected, None, FileObject::open(&path).unwrap()) {
+                Err(Error::Corruption(message)) => {
+                    assert!(message.contains(field), "应当提到{field}：{message}")
+                }
+                Err(other) => panic!("应当是 Corruption，实际是 {other:?}"),
+                Ok(_) => panic!("{field}对不上时不应该打得开"),
+            }
+        }
+    }
+
+    // 两个内容不同的文件，各自写出时都拿到自己的 ID；用一个的元数据去开另一个，拒绝。
+    #[test]
+    fn swapped_files_are_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_path = dir.path().join("00001.sst");
+        let second_path = dir.path().join("00002.sst");
+        let mut metas = Vec::new();
+        for path in [&first_path, &second_path] {
+            let mut builder = SsTableBuilder::new(4096);
+            builder.add(b"k", b"v");
+            metas.push(builder.build(1, None, path).unwrap().meta());
+        }
+
+        assert_ne!(metas[0].unique_id, metas[1].unique_id);
+        let opened = SsTable::open(&metas[0], None, FileObject::open(&second_path).unwrap());
+        assert!(matches!(opened, Err(Error::Corruption(_))));
     }
 
     // 打开时读回的 filter 与写的时候一样：文件里的每个 key 都回答可能有。
@@ -1120,7 +1440,8 @@ mod tests {
 
     /// 用 `cache` 打开 [`write_three_block_sst`] 写出的文件，编号是 `id`。
     fn open_cached(path: &Path, id: usize, cache: &Arc<BlockCache>) -> SsTable {
-        SsTable::open(id, Some(Arc::clone(cache)), FileObject::open(path).unwrap()).unwrap()
+        SsTable::open_without_expected(id, Some(Arc::clone(cache)), FileObject::open(path).unwrap())
+            .unwrap()
     }
 
     // 有缓存时，同一个块第二次读到的就是第一次放进缓存的那一个，没有重新读文件。
@@ -1135,7 +1456,8 @@ mod tests {
         let second = sst.read_block(1).unwrap();
 
         assert!(Arc::ptr_eq(&first, &second), "第二次读没有用上缓存");
-        assert!(cache.contains_key(&(1, 1)));
+        // 键是 (唯一 ID, 块的起点)：第 1 个块从 36 开始。
+        assert!(cache.contains_key(&(sst.unique_id(), 36)));
         assert_eq!(
             records_in_block(&sst, 1),
             expected(&[("d", "4"), ("e", "5"), ("f", "6")])
@@ -1188,7 +1510,10 @@ mod tests {
         bad_bytes[..32].fill(0xff);
         std::fs::write(&path, &bad_bytes).unwrap();
         assert!(sst.read_block(0).is_err());
-        assert!(!cache.contains_key(&(1, 0)), "读失败的块不应当放进缓存");
+        assert!(
+            !cache.contains_key(&(sst.unique_id(), 0)),
+            "读失败的块不应当放进缓存"
+        );
 
         std::fs::write(&path, &good_bytes).unwrap();
         assert_eq!(
@@ -1214,6 +1539,48 @@ mod tests {
 
         assert_eq!(records_in_block(&first, 0), expected(&[("k", "first")]));
         assert_eq!(records_in_block(&second, 0), expected(&[("k", "second")]));
+    }
+
+    // 两个 region 各自的 7 号文件共用一个缓存：编号相同，唯一 ID 不同，各读各的。
+    // 缓存键用编号时，后读的那个会拿到先读的那个的块。
+    #[test]
+    fn ssts_with_the_same_number_do_not_mix_their_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(new_block_cache(1 << 20));
+        let region_a = dir.path().join("a");
+        let region_b = dir.path().join("b");
+        for (region, value) in [(&region_a, "from a"), (&region_b, "from b")] {
+            std::fs::create_dir(region).unwrap();
+            let mut builder = SsTableBuilder::new(4096);
+            builder.add(b"k", value.as_bytes());
+            builder.build(7, None, &region.join("00007.sst")).unwrap();
+        }
+        let from_a = open_cached(&region_a.join("00007.sst"), 7, &cache);
+        let from_b = open_cached(&region_b.join("00007.sst"), 7, &cache);
+
+        assert_eq!(records_in_block(&from_a, 0), expected(&[("k", "from a")]));
+        assert_eq!(records_in_block(&from_b, 0), expected(&[("k", "from b")]));
+    }
+
+    // 同一个文件的硬链接：名字、目录、编号都不同，唯一 ID 相同，第二个直接命中第一个放进的块。
+    #[test]
+    fn hard_links_share_cached_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(new_block_cache(1 << 20));
+        let parent = dir.path().join("00003.sst");
+        let mut builder = SsTableBuilder::new(4096);
+        builder.add(b"k", b"v");
+        builder.build(3, None, &parent).unwrap();
+        let child = dir.path().join("00042.sst");
+        std::fs::hard_link(&parent, &child).unwrap();
+
+        let from_parent = open_cached(&parent, 3, &cache);
+        let from_child = open_cached(&child, 42, &cache);
+        let first = from_parent.read_block(0).unwrap();
+        let second = from_child.read_block(0).unwrap();
+
+        assert_eq!(from_parent.unique_id(), from_child.unique_id());
+        assert!(Arc::ptr_eq(&first, &second), "硬链接应当命中同一个缓存的块");
     }
 
     // 容量按块的字节数算：放不下所有的块时会淘汰，总量不超过容量。
@@ -1353,77 +1720,29 @@ mod tests {
         }
     }
 
-    // 版本 1 没有校验和：改坏一个 value 的字节，读出的就是错的内容，没有任何报错。
-    // 这正是版本 2 要解决的问题。
-    #[test]
-    fn version_1_does_not_notice_a_corrupted_value() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_three_block_sst_with_version(&dir, 1);
-        let mut bytes = std::fs::read(&path).unwrap();
-        // 第一个块的第一条记录：key 长度 2 字节、key "a"、value 长度 2 字节、value "1"。
-        assert_eq!(bytes[7], b'1');
-        bytes[7] = b'9';
-        std::fs::write(&path, &bytes).unwrap();
-
-        let records = open_and_read_every_block(&path).unwrap();
-
-        assert_eq!(records[0], ("a".to_string(), "9".to_string()));
-    }
-
-    // 版本 1 的文件照样能打开、读块、问 filter。
-    #[test]
-    fn version_1_files_are_still_readable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_three_block_sst_with_version(&dir, 1);
-
-        let sst = open_sst(&path).unwrap();
-
-        assert_eq!(sst.format_version(), 1);
-        assert_eq!(sst.block_meta_start(), 76);
-        let records = open_and_read_every_block(&path).unwrap();
-        let keys: Vec<&str> = records.iter().map(|(key, _value)| key.as_str()).collect();
-        assert_eq!(keys, vec!["a", "b", "c", "d", "e", "f", "g"]);
-        assert!(sst.bloom_may_contain(key_hash(b"d")));
-    }
-
-    // 读一个版本 1 的文件、写成新的文件（compaction 就是这样）：新文件是版本 2，内容不变。
-    #[test]
-    fn rewriting_a_version_1_file_produces_version_2() {
-        let dir = tempfile::tempdir().unwrap();
-        use crate::iterators::StorageIterator;
-        let old = Arc::new(open_sst(&write_three_block_sst_with_version(&dir, 1)).unwrap());
-        let mut iter = SsTableIterator::new_and_seek_to_first(old).unwrap();
-        let mut builder = SsTableBuilder::new(32);
-        while iter.is_valid() {
-            builder.add(iter.key(), iter.value());
-            iter.next().unwrap();
-        }
-        let new_path = dir.path().join("2.sst");
-
-        let written = builder.build(2, None, &new_path).unwrap();
-
-        assert_eq!(written.format_version(), SST_FORMAT_VERSION);
-        let records = open_and_read_every_block(&new_path).unwrap();
-        assert_eq!(records.len(), 7);
-        assert_eq!(records[6], ("g".to_string(), "7".to_string()));
-    }
-
-    // 每个校验和只算它前面那一段：块、索引、filter 的字节范围各自核对得上。
+    // 每个校验和只算它前面那一段：块、索引、filter、属性块、目录块的字节范围各自核对得上。
     #[test]
     fn each_checksum_covers_exactly_its_section() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_three_block_sst(&dir);
         let bytes = std::fs::read(&path).unwrap();
-        let len = bytes.len();
         let crc_at = |at: usize| read_u32(&bytes, at);
 
         // 三个块：[0, 32)、[36, 68)、[72, 84)，校验和紧跟在后面。
         for (start, end) in [(0, 32), (36, 68), (72, 84)] {
             assert_eq!(crc_at(end), crc32fast::hash(&bytes[start..end]));
         }
-        // 索引 [88, 122)，filter [126, len - 20)。
-        assert_eq!(crc_at(122), crc32fast::hash(&bytes[88..122]));
-        assert_eq!(crc_at(len - 20), crc32fast::hash(&bytes[126..len - 20]));
+        // 其余各段的位置包括末尾的校验和。
+        let footer = footer_of(&bytes);
+        let directory: std::collections::BTreeMap<String, Vec<u8>> =
+            directory_entries_of(&bytes).into_iter().collect();
+        let filter = BlockHandle::decode(&directory[FILTER_ENTRY], "测试").unwrap();
+        let properties = BlockHandle::decode(&directory[PROPERTIES_ENTRY], "测试").unwrap();
+        for handle in [footer.index, filter, properties, footer.directory] {
+            let start = handle.offset as usize;
+            let end = handle.end().unwrap() as usize - CHECKSUM_SIZE;
+            assert_eq!(crc_at(end), crc32fast::hash(&bytes[start..end]));
+        }
     }
 
     // 块的内容被改坏、改完仍能解码（改的是 value）：校验和发现了，报告是哪个块。
@@ -1448,21 +1767,31 @@ mod tests {
         assert_eq!(records_in_block(&sst, 0).len(), 3);
     }
 
-    // 索引或 filter 的内容被改坏：打开时就报告是哪一段的校验和不对。
+    // 索引、filter、属性块、目录块的内容被改坏：打开时就报告是哪一段的校验和不对。
     #[test]
-    fn open_reports_bad_checksum_of_index_and_filter() {
+    fn open_reports_bad_checksum_of_each_section() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_three_block_sst(&dir);
         let original = std::fs::read(&path).unwrap();
+        let footer = footer_of(&original);
+        let directory: std::collections::BTreeMap<String, Vec<u8>> =
+            directory_entries_of(&original).into_iter().collect();
+        let filter = BlockHandle::decode(&directory[FILTER_ENTRY], "测试").unwrap();
+        let properties = BlockHandle::decode(&directory[PROPERTIES_ENTRY], "测试").unwrap();
 
-        for (at, what) in [(100, "索引：校验和"), (130, "Bloom filter：校验和")] {
+        for (handle, what) in [
+            (footer.index, "索引：校验和"),
+            (filter, "Bloom filter：校验和"),
+            (properties, "属性块：校验和"),
+            (footer.directory, "目录块：校验和"),
+        ] {
             let mut bytes = original.clone();
-            bytes[at] ^= 0x01;
+            bytes[handle.offset as usize + 2] ^= 0x01;
             std::fs::write(&path, &bytes).unwrap();
             match open_sst(&path) {
                 Err(Error::Corruption(message)) => assert!(message.contains(what), "{message}"),
                 Err(other) => panic!("应当是 Corruption，实际是 {other:?}"),
-                Ok(_) => panic!("改坏第 {at} 个字节之后不应该打得开"),
+                Ok(_) => panic!("改坏{what}之后不应该打得开"),
             }
         }
     }

@@ -24,6 +24,7 @@ use std::path::Path;
 use bytes::BufMut;
 use serde::{Deserialize, Serialize};
 
+use crate::codec::{read_u32, read_u64};
 use crate::error::{Error, Result};
 
 /// manifest 在数据库目录里的文件名。
@@ -167,7 +168,7 @@ fn decode_records(buf: &[u8]) -> Result<(Vec<ManifestRecord>, usize)> {
         if remaining.len() < LEN_SIZE {
             break;
         }
-        let body_len = u64::from_be_bytes(remaining[..LEN_SIZE].try_into().unwrap());
+        let body_len = read_u64(remaining, 0);
         // 这一条的总长：长度、JSON、校验和。长度来自文件，可能是任意值，溢出时当作残尾。
         let frame_len = usize::try_from(body_len)
             .ok()
@@ -179,7 +180,7 @@ fn decode_records(buf: &[u8]) -> Result<(Vec<ManifestRecord>, usize)> {
         // 上面确认过总长没有溢出，这里的 `as usize` 不会截断。
         let body_end = LEN_SIZE + body_len as usize;
         let body = &remaining[LEN_SIZE..body_end];
-        let crc = u32::from_be_bytes(remaining[body_end..frame_len].try_into().unwrap());
+        let crc = read_u32(remaining, body_end);
         if crc != crc32fast::hash(body) {
             // 坏的是文件的最后一条：写到一半断电留下的残尾，停下。
             if offset + frame_len == buf.len() {

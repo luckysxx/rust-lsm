@@ -36,6 +36,7 @@ pub use iterator::BlockIterator;
 
 use bytes::BufMut;
 
+use crate::codec::read_u16;
 use crate::error::{Error, Result};
 
 /// 块里每个整数（长度、偏移、条数）占的字节数。
@@ -222,13 +223,6 @@ fn check_encoded_block(encoded: &[u8]) -> Result<()> {
 /// 造一个"数据块损坏"的错误。
 fn corrupt_block(message: &str) -> Error {
     Error::Corruption(format!("数据块：{message}"))
-}
-
-/// 读出 `bytes[at]` 与 `bytes[at + 1]` 这 2 个字节表示的整数（大端：高位字节在前）。
-///
-/// 相当于 Go 的 `binary.BigEndian.Uint16(bytes[at:])`。
-fn read_u16(bytes: &[u8], at: usize) -> u16 {
-    u16::from_be_bytes([bytes[at], bytes[at + 1]])
 }
 
 #[cfg(test)]

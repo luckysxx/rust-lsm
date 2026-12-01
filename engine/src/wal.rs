@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN};
+use crate::codec::{read_u16, read_u32};
 use crate::error::{Error, Result};
 use crate::manifest::sync_parent_dir;
 
@@ -334,7 +335,7 @@ pub fn decode_batches(buf: &[u8]) -> Result<(Vec<WalBatch>, usize)> {
         if remaining.len() < LEN_SIZE {
             break;
         }
-        let body_len = u32::from_be_bytes(remaining[..LEN_SIZE].try_into().unwrap());
+        let body_len = read_u32(remaining, 0);
         // 这一条的总长：长度、内容、校验和。长度来自文件，可能是任意值，溢出时当作残尾。
         let frame_len = usize::try_from(body_len)
             .ok()
@@ -346,7 +347,7 @@ pub fn decode_batches(buf: &[u8]) -> Result<(Vec<WalBatch>, usize)> {
         // 上面确认过总长没有溢出，这里的 `as usize` 不会截断。
         let body_end = LEN_SIZE + body_len as usize;
         let body = &remaining[LEN_SIZE..body_end];
-        let crc = u32::from_be_bytes(remaining[body_end..frame_len].try_into().unwrap());
+        let crc = read_u32(remaining, body_end);
         if crc != crc32fast::hash(body) {
             // 坏的是文件的最后一条：写到一半断电留下的残尾，停下。
             if offset + frame_len == buf.len() {
@@ -385,8 +386,7 @@ pub fn decode_body(body: &[u8]) -> Option<WalBatch> {
         if body_len < offset + ENTRY_LEN_SIZE {
             return None;
         }
-        let key_len =
-            u16::from_be_bytes(body[offset..offset + ENTRY_LEN_SIZE].try_into().unwrap()) as usize;
+        let key_len = read_u16(body, offset) as usize;
         offset += ENTRY_LEN_SIZE;
         if body_len < offset + key_len {
             return None;
@@ -396,8 +396,7 @@ pub fn decode_body(body: &[u8]) -> Option<WalBatch> {
         if body_len < offset + ENTRY_LEN_SIZE {
             return None;
         }
-        let value_len =
-            u16::from_be_bytes(body[offset..offset + ENTRY_LEN_SIZE].try_into().unwrap()) as usize;
+        let value_len = read_u16(body, offset) as usize;
         offset += ENTRY_LEN_SIZE;
         if body_len < offset + value_len {
             return None;

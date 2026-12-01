@@ -140,7 +140,7 @@ mod tests {
 
     fn open(path: &Path) -> Arc<SsTable> {
         let file = FileObject::open(path).unwrap();
-        Arc::new(SsTable::open(1, None, file).unwrap())
+        Arc::new(SsTable::open_without_expected(1, None, file).unwrap())
     }
 
     /// 七条记录分在三个块里：[a, c]、[d, f]、[g, g]。
