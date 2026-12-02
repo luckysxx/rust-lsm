@@ -2,17 +2,22 @@
 //!
 //! 运行期间只往末尾追加、不读：读写用的是内存里的状态，manifest 是留给下次打开的。
 //! 每次换状态（flush、合并、挪动）追加一条 [`VersionEdit`]，记下去掉了哪些文件、加上了
-//! 哪些、放在哪里；文件的第一条是 [`ManifestRecord::Init`]，记下数据库的形状。
+//! 哪些（每个文件一份 [`FileMeta`]）、放在哪里；第一条记录是 [`ManifestRecord::Init`]，
+//! 记下数据库的形状。
 //!
-//! 文件的样子（所有整数都是大端）：
+//! 文件的样子（版本 1，所有整数都是大端）：
 //!
 //! ```text
-//! ┌──────────┬──────────┬──────────┬───┐
-//! │ 第 0 条   │ 第 1 条   │ 第 2 条  │ … │
-//! └──────────┴──────────┴──────────┴───┘
+//! ┌────────┬──────────┬──────────┬──────────┬───┐
+//! │ 文件头  │ 第 0 条   │ 第 1 条   │ 第 2 条  │ … │
+//! └────────┴──────────┴──────────┴──────────┴───┘
 //!
-//! 一条： 长度（8 字节）│ 记录的 JSON（"长度"个字节）│ JSON 的 crc32（4 字节）
+//! 文件头：魔数（4 字节）│ 格式版本（4 字节）
+//! 一条：  长度（8 字节）│ 记录的 JSON（"长度"个字节）│ JSON 的 crc32（4 字节）
 //! ```
+//!
+//! 文件头在新建时写下、之后不再改。版本号放在 JSON 之外，记录的编码方式（比如以后不用
+//! JSON）变了也能先读到它，再决定怎样解后面的记录。格式宣布稳定之前只认当前一版。
 //!
 //! 崩溃时最后一条可能只写了一半。打开时读到不完整的最后一条，当作没写过，从文件里截掉；
 //! 中间的某一条对不上校验和，说明文件坏了，返回错误。
@@ -26,9 +31,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::{read_u32, read_u64};
 use crate::error::{Error, Result};
+use crate::table::FileMeta;
 
 /// manifest 在数据库目录里的文件名。
 pub const MANIFEST_FILE_NAME: &str = "MANIFEST";
+
+/// 文件头的魔数，"LSMM"。确认"这是引擎写的 manifest"，永远不变。
+pub const MANIFEST_MAGIC: u32 = 0x4C53_4D4D;
+
+/// 现在写出的 manifest 的格式版本，放在魔数后面。格式宣布稳定之前，打开时只认这一版。
+///
+/// - 版本 1：文件头加一列 JSON 记录，`VersionEdit.added` 是每个文件一份 [`FileMeta`]（R02）。
+///   在它之前的 manifest 没有文件头，开头是第一条记录的长度，魔数对不上。
+pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+
+/// 文件头的长度：魔数与版本号各 4 字节。
+pub const HEADER_SIZE: usize = 8;
 
 /// 一条记录的头部：记录的长度，8 字节。
 const LEN_SIZE: usize = 8;
@@ -56,17 +74,18 @@ pub enum Shape {
 /// 一次换状态：去掉哪些文件，加上哪些、放在哪里。
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct VersionEdit {
-    /// 去掉的文件编号。编号在整个数据库里唯一，所以不用写在哪一层。
+    /// 去掉的文件编号。编号在整个数据库里唯一，所以不用写在哪一层；去掉一个文件只需要
+    /// 知道是哪一个，不用再记它的元数据。
     pub removed: Vec<usize>,
-    /// 加上的文件编号，放到哪里由 `placement` 决定。
-    pub added: Vec<usize>,
+    /// 加上的文件，每个一份元数据，打开时与文件本身核对。放到哪里由 `placement` 决定。
+    pub added: Vec<FileMeta>,
     /// `added` 放到哪里。
     pub placement: Placement,
     /// 追加这条记录时下一个要分配的编号。重放后取最后一条的。
     pub next_sst_id: usize,
     /// 这次换状态把编号为多少的 memtable 写成了 SST：flush 才有，合并、挪动是 `None`。
     /// flush 从最旧的表开始一张一张做，所以编号不超过它的表都已写成 SST，它们的 WAL 不用再重放。
-    /// 是 `None` 时不写进 JSON；L14 之前写的记录也没有这一项，读出来都是 `None`。
+    /// 是 `None` 时不写进 JSON，读的时候没有这一项就是 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flushed_memtable_id: Option<usize>,
 }
@@ -89,21 +108,25 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// 新建一个空的 manifest。文件已经存在时返回错误，不覆盖。
+    /// 新建一个只有文件头、没有记录的 manifest。文件已经存在时返回错误，不覆盖。
     ///
-    /// 新建之后同步文件与它所在的目录，让"目录里有了这个文件"落到磁盘上。
+    /// 写完文件头之后同步文件与它所在的目录，让"目录里有了这个文件"落到磁盘上。
     pub fn create(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .append(true)
             .create_new(true)
             .open(path)?;
+        file.write_all(&encode_header())?;
         file.sync_all()?;
         sync_parent_dir(path)?;
         Ok(Self { file })
     }
 
     /// 打开已有的 manifest，读出全部记录。
+    ///
+    /// 先检查文件头（见 [`check_header`]）：魔数或版本不对时返回 [`Error::Corruption`]；
+    /// 文件头只写了一半（新建时崩溃）时重写文件头，当作没有记录。
     ///
     /// 末尾不完整的一条（崩溃时只写了一半）从文件里截掉并同步，之后的追加接在最后一条
     /// 完整的记录后面。中间某一条损坏时返回 [`Error::Corruption`]。
@@ -112,7 +135,16 @@ impl Manifest {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
 
-        let (records, valid_len) = decode_records(&buf)?;
+        if check_header(&buf)? == HeaderState::Partial {
+            // 新建时文件头还没写完就崩溃了：这时不可能有记录，从头重写文件头。
+            // 以追加方式打开的文件，截成 0 之后写入从开头开始。
+            file.set_len(0)?;
+            file.write_all(&encode_header())?;
+            file.sync_all()?;
+            return Ok((Self { file }, Vec::new()));
+        }
+
+        let (records, valid_len) = decode_records(&buf, HEADER_SIZE)?;
         if valid_len < buf.len() {
             file.set_len(valid_len as u64)?;
             file.sync_all()?;
@@ -139,9 +171,66 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 文件头的 8 个字节：魔数，然后是 [`MANIFEST_FORMAT_VERSION`]。
+pub fn encode_header() -> [u8; HEADER_SIZE] {
+    let mut header = [0; HEADER_SIZE];
+    header[..4].copy_from_slice(&MANIFEST_MAGIC.to_be_bytes());
+    header[4..].copy_from_slice(&MANIFEST_FORMAT_VERSION.to_be_bytes());
+    header
+}
+
+/// 文件开头的文件头是什么情况。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderState {
+    /// 完整，魔数与版本都对，后面接着记录。
+    Complete,
+    /// 不到 [`HEADER_SIZE`] 个字节，而且是 [`encode_header`] 的开头一段（包括空文件）：
+    /// 新建时文件头还没写完就崩溃了。
+    Partial,
+}
+
+/// 检查文件内容 `buf` 开头的文件头。
+///
+/// - 不到 [`HEADER_SIZE`] 个字节：是 [`encode_header`] 的开头一段时返回
+///   [`HeaderState::Partial`]，否则返回 [`Error::Corruption`]（不是写到一半，是别的内容）。
+/// - 魔数不是 [`MANIFEST_MAGIC`]：返回 [`Error::Corruption`]，说明这不是引擎写的 manifest，
+///   或者是加文件头之前的旧格式。
+/// - 版本不是 [`MANIFEST_FORMAT_VERSION`]：返回 [`Error::Corruption`]，说明读到的版本与
+///   认得的版本（格式宣布稳定之前只认当前一版，旧数据要重建）。
+/// - 都对：返回 [`HeaderState::Complete`]。
+///
+/// 先认魔数，再认版本：魔数不对说明根本不是 manifest，这时它的"版本号"没有意义。
+fn check_header(buf: &[u8]) -> Result<HeaderState> {
+    let header = encode_header();
+    if buf.len() < HEADER_SIZE {
+        if header.starts_with(buf) {
+            return Ok(HeaderState::Partial);
+        }
+        return Err(Error::Corruption(format!(
+            "manifest 只有 {} 个字节，又不是文件头的开头一段：不是写到一半的文件头，是别的内容",
+            buf.len()
+        )));
+    }
+    if buf[..4] != header[..4] {
+        return Err(Error::Corruption(
+            "manifest 开头的魔数不对：不是引擎写的 manifest，或者是加文件头之前的旧格式\
+             （格式宣布稳定之前只认当前一版，旧数据请重建）"
+                .to_string(),
+        ));
+    }
+    let version = read_u32(buf, 4);
+    if version != MANIFEST_FORMAT_VERSION {
+        return Err(Error::Corruption(format!(
+            "manifest 的格式版本是 {version}，只认得版本 {MANIFEST_FORMAT_VERSION}\
+             （格式宣布稳定之前只认当前一版，旧数据请重建）"
+        )));
+    }
+    Ok(HeaderState::Complete)
+}
+
 /// 把一条记录编码成文件里的一段：长度、JSON、校验和。
 pub fn encode_record(record: &ManifestRecord) -> Vec<u8> {
-    let body = serde_json::to_vec(record).expect("记录里只有整数与枚举，编码不会失败");
+    let body = serde_json::to_vec(record).expect("记录里只有整数、字符串与枚举，编码不会失败");
     let checksum = crc32fast::hash(&body);
     let mut frame = Vec::with_capacity(LEN_SIZE + body.len() + CHECKSUM_SIZE);
     frame.put_u64(body.len() as u64);
@@ -150,8 +239,8 @@ pub fn encode_record(record: &ManifestRecord) -> Vec<u8> {
     frame
 }
 
-/// 从文件的全部内容里逐条解出记录，返回解出的记录，以及它们一共占了多少字节
-/// （最后一条完整记录的末尾）。
+/// 从文件的全部内容 `buf` 的第 `start` 个字节起（前面是文件头）逐条解出记录，返回解出的
+/// 记录，以及最后一条完整记录的末尾在 `buf` 里的位置。错误信息里的位置也从文件开头算。
 ///
 /// - 剩下的字节不够一条完整的记录（长度不够 8 字节，或者长度说的字节数超出了剩下的）：
 ///   是只写了一半的残尾，停下，不算错误。
@@ -160,8 +249,8 @@ pub fn encode_record(record: &ManifestRecord) -> Vec<u8> {
 /// - 校验和对得上，JSON 却解不出 [`ManifestRecord`]：返回 [`Error::Corruption`]。
 ///
 /// 长度来自文件，可能是任意值，计算位置时不能溢出。
-fn decode_records(buf: &[u8]) -> Result<(Vec<ManifestRecord>, usize)> {
-    let mut offset = 0;
+fn decode_records(buf: &[u8], start: usize) -> Result<(Vec<ManifestRecord>, usize)> {
+    let mut offset = start;
     let mut manifest_records: Vec<ManifestRecord> = Vec::new();
     while offset < buf.len() {
         let remaining = &buf[offset..];
@@ -204,16 +293,16 @@ fn decode_records(buf: &[u8]) -> Result<(Vec<ManifestRecord>, usize)> {
     Ok((manifest_records, offset))
 }
 
-/// 重放 manifest 得到的文件列表。只有编号，文件还没有打开。
+/// 重放 manifest 得到的文件列表：每个文件一份元数据，文件还没有打开。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveredLayout {
     /// 数据库的形状，来自第一条记录。
     pub shape: Shape,
-    /// L0 的文件编号，新的在前。tiered 时一直是空的。
-    pub l0: Vec<usize>,
-    /// 分层时是 L1 往下各层的编号，第 0 项是 L1，层内的顺序没有意义，打开文件之后按首 key 排；
+    /// L0 的文件，新的在前。tiered 时一直是空的。
+    pub l0: Vec<FileMeta>,
+    /// 分层时是 L1 往下各层的文件，第 0 项是 L1，层内的顺序没有意义，打开文件之后按首 key 排；
     /// tiered 时是各个 tier，第 0 个最新，tier 内是合并输出的顺序。
-    pub levels: Vec<Vec<usize>>,
+    pub levels: Vec<Vec<FileMeta>>,
     /// 下一个要分配的编号。
     pub next_sst_id: usize,
     /// 已经写成 SST 的 memtable 里编号最大的一张（高水位）：编号不超过它的 WAL 都没用了。
@@ -294,7 +383,7 @@ fn apply_edit(layout: &mut RecoveredLayout, edit: &VersionEdit) -> Result<()> {
     match (layout.shape, edit.placement) {
         (Shape::Levels { .. }, Placement::L0) => {
             remove_ids(layout, &edit.removed)?;
-            layout.l0.splice(0..0, edit.added.iter().copied());
+            layout.l0.splice(0..0, edit.added.iter().cloned());
         }
         (Shape::Levels { max_levels }, Placement::Level(level)) => {
             if level == 0 || level > max_levels {
@@ -303,7 +392,7 @@ fn apply_edit(layout: &mut RecoveredLayout, edit: &VersionEdit) -> Result<()> {
                 )));
             }
             remove_ids(layout, &edit.removed)?;
-            layout.levels[level - 1].extend(edit.added.iter().copied());
+            layout.levels[level - 1].extend(edit.added.iter().cloned());
         }
         (Shape::Tiers, Placement::Tier) => {
             let start = match edit.removed.first() {
@@ -331,9 +420,11 @@ fn apply_edit(layout: &mut RecoveredLayout, edit: &VersionEdit) -> Result<()> {
     Ok(())
 }
 
-/// `lists` 里第几个列表含有编号 `id`；都没有时返回 `None`。
-fn find_list(lists: &[Vec<usize>], id: usize) -> Option<usize> {
-    lists.iter().position(|list| list.contains(&id))
+/// `lists` 里第几个列表含有编号为 `id` 的文件；都没有时返回 `None`。
+fn find_list(lists: &[Vec<FileMeta>], id: usize) -> Option<usize> {
+    lists
+        .iter()
+        .position(|list| list.iter().any(|meta| meta.id == id))
 }
 
 /// 从 L0 与各层（或各个 tier）里去掉这些编号。某个编号哪里都找不到时返回
@@ -342,7 +433,7 @@ fn find_list(lists: &[Vec<usize>], id: usize) -> Option<usize> {
 /// 去掉之后变空的 tier 不在这里拿掉，由调用方决定。
 fn remove_ids(layout: &mut RecoveredLayout, ids: &[usize]) -> Result<()> {
     for &id in ids {
-        if let Some(index) = layout.l0.iter().position(|&x| x == id) {
+        if let Some(index) = layout.l0.iter().position(|meta| meta.id == id) {
             layout.l0.remove(index);
             continue;
         }
@@ -352,7 +443,7 @@ fn remove_ids(layout: &mut RecoveredLayout, ids: &[usize]) -> Result<()> {
             )));
         };
         let list = &mut layout.levels[list_index];
-        let index = list.iter().position(|&x| x == id).unwrap();
+        let index = list.iter().position(|meta| meta.id == id).unwrap();
         list.remove(index);
     }
     Ok(())
@@ -361,6 +452,33 @@ fn remove_ids(layout: &mut RecoveredLayout, ids: &[usize]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+
+    /// 编号为 `id` 的文件的一份元数据。其余几项由编号算出来，不同编号各不相同。
+    fn meta(id: usize) -> FileMeta {
+        FileMeta {
+            id,
+            unique_id: 0xabcd_0000_0000_0000_0000_0000_0000_0000 + id as u128,
+            size: 1000 + id as u64,
+            first_key: Bytes::from(format!("k{id}a")),
+            last_key: Bytes::from(format!("k{id}z")),
+        }
+    }
+
+    /// 这些编号的文件各一份元数据。
+    fn metas(ids: &[usize]) -> Vec<FileMeta> {
+        ids.iter().map(|&id| meta(id)).collect()
+    }
+
+    /// 一列文件的编号。
+    fn ids(list: &[FileMeta]) -> Vec<usize> {
+        list.iter().map(|meta| meta.id).collect()
+    }
+
+    /// 各层（或各个 tier）的编号。
+    fn level_ids(layout: &RecoveredLayout) -> Vec<Vec<usize>> {
+        layout.levels.iter().map(|list| ids(list)).collect()
+    }
 
     /// 几条不同种类的记录：形状、分层的 flush、合并、tiered 的 flush。
     fn sample_records() -> Vec<ManifestRecord> {
@@ -368,21 +486,21 @@ mod tests {
             ManifestRecord::Init(Shape::Levels { max_levels: 3 }),
             ManifestRecord::Edit(VersionEdit {
                 removed: vec![],
-                added: vec![1],
+                added: metas(&[1]),
                 placement: Placement::L0,
                 next_sst_id: 2,
                 flushed_memtable_id: None,
             }),
             ManifestRecord::Edit(VersionEdit {
                 removed: vec![2, 1],
-                added: vec![3, 4],
+                added: metas(&[3, 4]),
                 placement: Placement::Level(1),
                 next_sst_id: 5,
                 flushed_memtable_id: None,
             }),
             ManifestRecord::Edit(VersionEdit {
                 removed: vec![],
-                added: vec![5],
+                added: metas(&[5]),
                 placement: Placement::Tier,
                 next_sst_id: 6,
                 flushed_memtable_id: None,
@@ -412,12 +530,13 @@ mod tests {
 
     // ---------- 编码与解码 ----------
 
-    // 一条记录编码后是"8 字节长度 + JSON + 4 字节校验和"，JSON 是人能读的样子。
+    // 一条记录编码后是"8 字节长度 + JSON + 4 字节校验和"，JSON 是人能读的样子：
+    // 加上的文件写成对象，ID 与 key 是十六进制字符串。
     #[test]
     fn encode_writes_length_json_and_checksum() {
         let record = ManifestRecord::Edit(VersionEdit {
             removed: vec![2],
-            added: vec![3],
+            added: metas(&[3]),
             placement: Placement::Level(1),
             next_sst_id: 4,
             flushed_memtable_id: None,
@@ -425,8 +544,12 @@ mod tests {
 
         let frame = encode_record(&record);
 
-        let json =
-            r#"{"Edit":{"removed":[2],"added":[3],"placement":{"Level":1},"next_sst_id":4}}"#;
+        let json = concat!(
+            r#"{"Edit":{"removed":[2],"added":[{"id":3,"#,
+            r#""unique_id":"abcd0000000000000000000000000003","size":1003,"#,
+            r#""first_key":"6b3361","last_key":"6b337a"}],"#,
+            r#""placement":{"Level":1},"next_sst_id":4}}"#
+        );
         assert_eq!(&frame[..8], &(json.len() as u64).to_be_bytes());
         assert_eq!(&frame[8..8 + json.len()], json.as_bytes());
         assert_eq!(
@@ -438,7 +561,7 @@ mod tests {
     // 空的内容：没有记录，占 0 字节。
     #[test]
     fn decode_empty_buffer() {
-        let (records, valid_len) = decode_records(&[]).unwrap();
+        let (records, valid_len) = decode_records(&[], 0).unwrap();
         assert!(records.is_empty());
         assert_eq!(valid_len, 0);
     }
@@ -449,7 +572,7 @@ mod tests {
         let records = sample_records();
         let (buf, _) = encode_all(&records);
 
-        let (decoded, valid_len) = decode_records(&buf).unwrap();
+        let (decoded, valid_len) = decode_records(&buf, 0).unwrap();
 
         assert_eq!(decoded, records);
         assert_eq!(valid_len, buf.len());
@@ -463,7 +586,7 @@ mod tests {
         let (buf, ends) = encode_all(&records);
 
         for cut in 0..=buf.len() {
-            let (decoded, valid_len) = decode_records(&buf[..cut]).unwrap();
+            let (decoded, valid_len) = decode_records(&buf[..cut], 0).unwrap();
             let complete = ends.iter().filter(|&&end| end <= cut).count();
             let expected_len = if complete == 0 { 0 } else { ends[complete - 1] };
             assert_eq!(decoded, records[..complete], "截在第 {cut} 字节");
@@ -479,7 +602,7 @@ mod tests {
         let last_start = ends[ends.len() - 2];
         buf[last_start + 10] ^= 0xff;
 
-        let (decoded, valid_len) = decode_records(&buf).unwrap();
+        let (decoded, valid_len) = decode_records(&buf, 0).unwrap();
 
         assert_eq!(decoded, records[..records.len() - 1]);
         assert_eq!(valid_len, last_start);
@@ -492,7 +615,7 @@ mod tests {
         let (mut buf, ends) = encode_all(&records);
         buf[ends[0] + 10] ^= 0xff;
 
-        match decode_records(&buf) {
+        match decode_records(&buf, 0) {
             Err(Error::Corruption(_)) => {}
             other => panic!("应当是 Corruption，实际是 {other:?}"),
         }
@@ -504,7 +627,7 @@ mod tests {
         let mut buf = encode_record(&sample_records()[0]);
         buf.extend_from_slice(&frame_of(b"not a record"));
 
-        match decode_records(&buf) {
+        match decode_records(&buf, 0) {
             Err(Error::Corruption(_)) => {}
             other => panic!("应当是 Corruption，实际是 {other:?}"),
         }
@@ -518,7 +641,7 @@ mod tests {
         buf.extend_from_slice(&u64::MAX.to_be_bytes());
         buf.extend_from_slice(b"garbage");
 
-        let (decoded, valid_len) = decode_records(&buf).unwrap();
+        let (decoded, valid_len) = decode_records(&buf, 0).unwrap();
 
         assert_eq!(decoded, sample_records()[..1]);
         assert_eq!(valid_len, first.len());
@@ -604,20 +727,163 @@ mod tests {
     }
 
     // 中间损坏的文件打开失败，文件不被截断（不能把后面完好的记录一起丢掉）。
+    // 错误信息里的位置从文件开头算，包括文件头。
     #[test]
     fn recover_keeps_a_corrupted_file_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(MANIFEST_FILE_NAME);
-        let (mut buf, ends) = encode_all(&sample_records());
-        buf[ends[0] + 10] ^= 0xff;
+        let (records, ends) = encode_all(&sample_records());
+        let mut buf = encode_header().to_vec();
+        buf.extend_from_slice(&records);
+        buf[HEADER_SIZE + ends[0] + 10] ^= 0xff;
         std::fs::write(&path, &buf).unwrap();
 
-        match Manifest::recover(&path) {
-            Err(Error::Corruption(_)) => {}
-            Err(other) => panic!("应当是 Corruption，实际是 {other:?}"),
-            Ok(_) => panic!("中间损坏的文件不应该打得开"),
-        }
+        let message = expect_corruption(Manifest::recover(&path));
+        let second_record_start = HEADER_SIZE + ends[0];
+        assert!(
+            message.contains(&format!("第 {second_record_start} 字节起")),
+            "{message}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), buf);
+    }
+
+    /// 期望打开失败、是 Corruption，返回错误信息。
+    fn expect_corruption<T>(result: Result<T>) -> String {
+        match result {
+            Err(Error::Corruption(message)) => message,
+            Err(other) => panic!("应当是 Corruption，实际是 {other:?}"),
+            Ok(_) => panic!("应当打开失败"),
+        }
+    }
+
+    // ---------- 文件头 ----------
+
+    // 文件头是魔数加版本号，各 4 字节、大端。
+    #[test]
+    fn header_is_magic_then_version() {
+        let header = encode_header();
+        assert_eq!(&header[..4], b"LSMM");
+        assert_eq!(&header[4..], &MANIFEST_FORMAT_VERSION.to_be_bytes());
+    }
+
+    // 完整的文件头，后面有没有记录、记录是什么都不管：Complete。
+    #[test]
+    fn check_header_accepts_the_current_header() {
+        let header = encode_header();
+        assert_eq!(check_header(&header).unwrap(), HeaderState::Complete);
+
+        let mut with_records = header.to_vec();
+        with_records.extend_from_slice(&encode_all(&sample_records()).0);
+        assert_eq!(check_header(&with_records).unwrap(), HeaderState::Complete);
+
+        let mut with_garbage = header.to_vec();
+        with_garbage.extend_from_slice(&[0xff; 3]);
+        assert_eq!(check_header(&with_garbage).unwrap(), HeaderState::Complete);
+    }
+
+    // 文件头的每一个开头段（0 到 7 个字节，包括空文件）：新建时写到一半，Partial。
+    #[test]
+    fn check_header_treats_every_prefix_as_partial() {
+        let header = encode_header();
+        for len in 0..HEADER_SIZE {
+            assert_eq!(
+                check_header(&header[..len]).unwrap(),
+                HeaderState::Partial,
+                "前 {len} 个字节"
+            );
+        }
+    }
+
+    // 不到 8 个字节、又不是文件头的开头：不是写到一半，是别的内容，Corruption。
+    #[test]
+    fn check_header_rejects_a_short_file_that_is_not_a_prefix() {
+        expect_corruption(check_header(b"X"));
+        expect_corruption(check_header(b"LSMX"));
+        // 魔数完整，版本号只写了一部分，而且与当前版本的开头不同。
+        let mut bad_version_prefix = b"LSMM".to_vec();
+        bad_version_prefix.push(0xff);
+        expect_corruption(check_header(&bad_version_prefix));
+    }
+
+    // 加文件头之前的旧 manifest：开头是第一条记录的长度，魔数对不上。
+    #[test]
+    fn check_header_rejects_an_old_manifest_without_header() {
+        let (old, _) = encode_all(&sample_records());
+        let message = expect_corruption(check_header(&old));
+        assert!(message.contains("魔数"), "{message}");
+    }
+
+    // 魔数对、版本不是当前这一版（更新的或更旧的）：Corruption，信息里有读到的版本与认得的版本。
+    #[test]
+    fn check_header_rejects_another_version() {
+        for version in [0, MANIFEST_FORMAT_VERSION + 1, 99] {
+            let mut header = encode_header();
+            header[4..].copy_from_slice(&version.to_be_bytes());
+            let message = expect_corruption(check_header(&header));
+            assert!(message.contains(&version.to_string()), "{message}");
+            assert!(
+                message.contains(&MANIFEST_FORMAT_VERSION.to_string()),
+                "{message}"
+            );
+        }
+    }
+
+    // 魔数与版本号都不对时报魔数：先认魔数。
+    #[test]
+    fn check_header_checks_the_magic_first() {
+        let mut header = encode_header();
+        header[0] ^= 0xff;
+        header[4..].copy_from_slice(&99u32.to_be_bytes());
+        let message = expect_corruption(check_header(&header));
+        assert!(message.contains("魔数"), "{message}");
+        assert!(!message.contains("99"), "{message}");
+    }
+
+    // 新建的 manifest 只有文件头。
+    #[test]
+    fn create_writes_only_the_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MANIFEST_FILE_NAME);
+        drop(Manifest::create(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), encode_header());
+    }
+
+    // 文件头只写了一半（包括空文件）：打开时补全文件头，没有记录；之后追加、再打开都正常。
+    #[test]
+    fn recover_rewrites_a_partial_header() {
+        let header = encode_header();
+        for len in 0..HEADER_SIZE {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(MANIFEST_FILE_NAME);
+            std::fs::write(&path, &header[..len]).unwrap();
+
+            let (mut manifest, recovered) = Manifest::recover(&path).unwrap();
+            assert!(recovered.is_empty(), "前 {len} 个字节");
+            assert_eq!(std::fs::read(&path).unwrap(), header, "前 {len} 个字节");
+
+            manifest.append(&sample_records()[0]).unwrap();
+            drop(manifest);
+            let (_, recovered) = Manifest::recover(&path).unwrap();
+            assert_eq!(recovered, sample_records()[..1], "前 {len} 个字节");
+        }
+    }
+
+    // 旧格式或别的版本的 manifest：打开失败，文件不动。
+    #[test]
+    fn recover_rejects_a_bad_header_and_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MANIFEST_FILE_NAME);
+        let (old, _) = encode_all(&sample_records());
+        std::fs::write(&path, &old).unwrap();
+        expect_corruption(Manifest::recover(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+
+        let mut newer = encode_header().to_vec();
+        newer[4..].copy_from_slice(&(MANIFEST_FORMAT_VERSION + 1).to_be_bytes());
+        newer.extend_from_slice(&old);
+        std::fs::write(&path, &newer).unwrap();
+        expect_corruption(Manifest::recover(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
     }
 
     // ---------- 重放：replay、apply_edit ----------
@@ -631,7 +897,7 @@ mod tests {
     ) -> ManifestRecord {
         ManifestRecord::Edit(VersionEdit {
             removed: removed.to_vec(),
-            added: added.to_vec(),
+            added: metas(added),
             placement,
             next_sst_id: next,
             flushed_memtable_id: None,
@@ -666,7 +932,7 @@ mod tests {
         let levels = replay_levels(vec![]).unwrap();
         assert_eq!(levels.shape, Shape::Levels { max_levels: 3 });
         assert!(levels.l0.is_empty());
-        assert_eq!(levels.levels, vec![Vec::<usize>::new(); 3]);
+        assert_eq!(level_ids(&levels), vec![Vec::<usize>::new(); 3]);
         assert_eq!(levels.next_sst_id, 1);
 
         let tiers = replay_tiers(vec![]).unwrap();
@@ -692,8 +958,8 @@ mod tests {
             edit(&[], &[3], Placement::L0, 4),
         ])
         .unwrap();
-        assert_eq!(layout.l0, vec![3, 2, 1]);
-        assert_eq!(layout.levels, vec![Vec::<usize>::new(); 3]);
+        assert_eq!(ids(&layout.l0), vec![3, 2, 1]);
+        assert_eq!(level_ids(&layout), vec![Vec::<usize>::new(); 3]);
         assert_eq!(layout.next_sst_id, 4);
     }
 
@@ -711,8 +977,8 @@ mod tests {
             edit(&[4, 7], &[8, 9], Placement::Level(2), 10),
         ])
         .unwrap();
-        assert_eq!(layout.l0, vec![6, 3]);
-        assert_eq!(layout.levels, vec![vec![], vec![8, 9], vec![]]);
+        assert_eq!(ids(&layout.l0), vec![6, 3]);
+        assert_eq!(level_ids(&layout), vec![vec![], vec![8, 9], vec![]]);
         assert_eq!(layout.next_sst_id, 10);
     }
 
@@ -727,7 +993,7 @@ mod tests {
         ])
         .unwrap();
         assert!(layout.l0.is_empty());
-        assert_eq!(layout.levels, vec![vec![4], vec![], vec![]]);
+        assert_eq!(level_ids(&layout), vec![vec![4], vec![], vec![]]);
     }
 
     // trivial move：同一个文件从 L1 去掉、放进 L2，编号不变。
@@ -740,7 +1006,7 @@ mod tests {
         ])
         .unwrap();
         assert!(layout.l0.is_empty());
-        assert_eq!(layout.levels, vec![vec![], vec![1], vec![]]);
+        assert_eq!(level_ids(&layout), vec![vec![], vec![1], vec![]]);
     }
 
     // 全量合并：所有文件换成最底层的输出；输出为空（全是墓碑）时只是全部拿掉。
@@ -755,7 +1021,7 @@ mod tests {
         ])
         .unwrap();
         assert!(layout.l0.is_empty());
-        assert_eq!(layout.levels, vec![Vec::<usize>::new(); 3]);
+        assert_eq!(level_ids(&layout), vec![Vec::<usize>::new(); 3]);
         assert_eq!(layout.next_sst_id, 6);
     }
 
@@ -797,7 +1063,7 @@ mod tests {
         ])
         .unwrap();
         assert!(layout.l0.is_empty());
-        assert_eq!(layout.levels, vec![vec![3], vec![2], vec![1]]);
+        assert_eq!(level_ids(&layout), vec![vec![3], vec![2], vec![1]]);
         assert_eq!(layout.next_sst_id, 4);
     }
 
@@ -813,7 +1079,7 @@ mod tests {
             edit(&[3, 2], &[5, 6], Placement::Tier, 7),
         ])
         .unwrap();
-        assert_eq!(layout.levels, vec![vec![4], vec![5, 6], vec![1]]);
+        assert_eq!(level_ids(&layout), vec![vec![4], vec![5, 6], vec![1]]);
         assert_eq!(layout.next_sst_id, 7);
     }
 
@@ -827,7 +1093,7 @@ mod tests {
             edit(&[3, 2], &[], Placement::Tier, 4),
         ])
         .unwrap();
-        assert_eq!(layout.levels, vec![vec![1]]);
+        assert_eq!(level_ids(&layout), vec![vec![1]]);
     }
 
     // tiered 的全量合并：多文件的 tier 也整个拿掉，全部换成一个 tier。
@@ -841,7 +1107,7 @@ mod tests {
             edit(&[5, 3, 4], &[6, 7, 8], Placement::Tier, 9),
         ])
         .unwrap();
-        assert_eq!(layout.levels, vec![vec![6, 7, 8]]);
+        assert_eq!(level_ids(&layout), vec![vec![6, 7, 8]]);
         assert_eq!(layout.next_sst_id, 9);
     }
 
@@ -865,7 +1131,7 @@ mod tests {
         let (_, recovered) = Manifest::recover(&path).unwrap();
         assert_eq!(replay(&recovered).unwrap(), replay(&records).unwrap());
         assert_eq!(
-            replay(&recovered).unwrap().levels,
+            level_ids(&replay(&recovered).unwrap()),
             vec![vec![3], vec![], vec![]]
         );
     }
@@ -874,21 +1140,54 @@ mod tests {
     fn flush_edit(added: &[usize], flushed: usize, next: usize) -> ManifestRecord {
         ManifestRecord::Edit(VersionEdit {
             removed: vec![],
-            added: added.to_vec(),
+            added: metas(added),
             placement: Placement::L0,
             next_sst_id: next,
             flushed_memtable_id: Some(flushed),
         })
     }
 
-    // L14 之前写的记录没有 flushed_memtable_id：照样解得出来，这一项是 None。
+    // 重放保留每个文件完整的元数据，不只是编号；trivial move 带着同一份元数据换层。
     #[test]
-    fn old_record_without_flushed_memtable_id_decodes() {
-        let json = r#"{"Edit":{"removed":[],"added":[1],"placement":"L0","next_sst_id":2}}"#;
+    fn replay_keeps_the_whole_file_meta() {
+        let layout = replay_levels(vec![
+            edit(&[], &[1], Placement::L0, 2),
+            edit(&[], &[2], Placement::L0, 3),
+            edit(&[1], &[1], Placement::Level(2), 3),
+        ])
+        .unwrap();
+        assert_eq!(layout.l0, vec![meta(2)]);
+        assert_eq!(layout.levels[1], vec![meta(1)]);
+    }
 
-        let record: ManifestRecord = serde_json::from_str(json).unwrap();
+    // 只记编号的旧记录（`added` 是数字）不再认得：解不出来，记录所在的文件打开失败。
+    #[test]
+    fn record_with_bare_ids_is_rejected() {
+        let old_body = br#"{"Edit":{"removed":[],"added":[1],"placement":"L0","next_sst_id":2}}"#;
+        let mut buf = encode_record(&sample_records()[0]);
+        buf.extend_from_slice(&frame_of(old_body));
+        expect_corruption(decode_records(&buf, 0));
+    }
 
-        assert_eq!(record, edit(&[], &[1], Placement::L0, 2));
+    // 元数据里的 ID 不是 32 个十六进制字符、key 不是十六进制：解不出来。
+    #[test]
+    fn record_with_a_bad_file_meta_is_rejected() {
+        let good = serde_json::to_string(&ManifestRecord::Edit(VersionEdit {
+            removed: vec![],
+            added: metas(&[1]),
+            placement: Placement::L0,
+            next_sst_id: 2,
+            flushed_memtable_id: None,
+        }))
+        .unwrap();
+        let short_id = good.replace("abcd0000000000000000000000000001", "abcd01");
+        let bad_key = good.replace(r#""first_key":"6b3161""#, r#""first_key":"k1a""#);
+        for body in [short_id, bad_key] {
+            assert_ne!(body, good);
+            let mut buf = encode_record(&sample_records()[0]);
+            buf.extend_from_slice(&frame_of(body.as_bytes()));
+            expect_corruption(decode_records(&buf, 0));
+        }
     }
 
     // 高水位取最后一条 flush 记录的；合并的记录（None）不改变它；没有 flush 过时是 None。
@@ -906,8 +1205,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(layout.flushed_memtable_id, Some(5));
-        assert_eq!(layout.l0, Vec::<usize>::new());
-        assert_eq!(layout.levels[0], vec![6]);
+        assert_eq!(ids(&layout.l0), Vec::<usize>::new());
+        assert_eq!(ids(&layout.levels[0]), vec![6]);
     }
 
     // 空表的 flush：没有加上文件，只把高水位往上推；tiered 时也不留下空的 tier。

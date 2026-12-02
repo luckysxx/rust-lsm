@@ -42,7 +42,8 @@ use crate::manifest::{
 use crate::mem_table::{MemTable, MemTableIterator, bound_to_owned};
 use crate::stats::{Stats, StatsSnapshot};
 use crate::table::{
-    BlockCache, FileObject, SsTable, SsTableBuilder, SsTableIterator, key_hash, new_block_cache,
+    BlockCache, FileMeta, FileObject, SsTable, SsTableBuilder, SsTableIterator, key_hash,
+    new_block_cache,
 };
 use crate::wal;
 
@@ -189,30 +190,39 @@ impl LsmStorage {
         };
         let stats = Arc::new(Stats::new());
 
-        // 文件列表：重放 manifest 得到编号，再逐个打开。
+        // 文件列表：重放 manifest 得到每个文件的元数据，再逐个打开、与文件本身核对。
         let shape = shape_of(&options);
         let (manifest, layout) = open_manifest(path, shape)?;
-        let open_sst = |id: usize| -> Result<Arc<SsTable>> {
-            let file = FileObject::open(&sst_path(path, id)).map_err(|error| match error {
+        let open_sst = |meta: &FileMeta| -> Result<Arc<SsTable>> {
+            let file_path = sst_path(path, meta.id);
+            let file = FileObject::open(&file_path).map_err(|error| match error {
                 Error::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
-                    Error::Corruption(format!("manifest 记下的 SST {id:05}.sst 不在目录里"))
+                    Error::Corruption(format!(
+                        "manifest 记下的 SST {} 不在目录里",
+                        file_path.display()
+                    ))
                 }
                 other => other,
             })?;
-            // TODO(1a-2)：manifest 记下 FileMeta 之后改用 `SsTable::open` 核对。
-            let sst = SsTable::open_without_expected(id, block_cache.clone(), file)?
-                .with_stats(Arc::clone(&stats));
-            Ok(Arc::new(sst))
+            // SST 自己的错误只说是哪一段坏了，这里补上是哪个文件。
+            let sst =
+                SsTable::open(meta, block_cache.clone(), file).map_err(|error| match error {
+                    Error::Corruption(message) => {
+                        Error::Corruption(format!("{}：{message}", file_path.display()))
+                    }
+                    other => other,
+                })?;
+            Ok(Arc::new(sst.with_stats(Arc::clone(&stats))))
         };
         let mut l0_sstables = Vec::new();
-        for &id in &layout.l0 {
-            l0_sstables.push(open_sst(id)?);
+        for meta in &layout.l0 {
+            l0_sstables.push(open_sst(meta)?);
         }
         let mut levels = Vec::new();
-        for ids in &layout.levels {
+        for metas in &layout.levels {
             let mut level = Vec::new();
-            for &id in ids {
-                level.push(open_sst(id)?);
+            for meta in metas {
+                level.push(open_sst(meta)?);
             }
             // 分层时 manifest 不记层内的顺序：每层是按 key 排好、互不重叠的一列，按首 key
             // 排一次就是原来的顺序。tier 内的顺序 manifest 记着，不用排。
@@ -325,7 +335,8 @@ impl LsmStorage {
         Ok(())
     }
 
-    /// 一次换状态在 manifest 里的记录：去掉 `removed`，加上 `added`，放在 `placement`。
+    /// 一次换状态在 manifest 里的记录：去掉 `removed`（只记编号），加上 `added`（每个文件
+    /// 记一份元数据），放在 `placement`。
     /// 下一个编号取现在的值：分配编号不拿锁，但已经分配出去的编号都比它小。
     fn version_edit<'a>(
         &self,
@@ -335,7 +346,7 @@ impl LsmStorage {
     ) -> VersionEdit {
         VersionEdit {
             removed: removed.map(|sst| sst.id()).collect(),
-            added: added.iter().map(|sst| sst.id()).collect(),
+            added: added.iter().map(|sst| sst.meta()).collect(),
             placement,
             next_sst_id: self.next_sst_id.load(Ordering::SeqCst),
             flushed_memtable_id: None,
@@ -939,7 +950,7 @@ fn remove_unlisted_ssts(dir: &Path, layout: &RecoveredLayout) -> Result<()> {
         .l0
         .iter()
         .chain(layout.levels.iter().flatten())
-        .copied()
+        .map(|meta| meta.id)
         .collect();
     if let Some(&too_large) = listed.iter().find(|&&id| id >= layout.next_sst_id) {
         return Err(Error::Corruption(format!(
@@ -1113,19 +1124,34 @@ mod tests {
         (l0, levels)
     }
 
-    /// 读出目录里的 manifest 并重放，检查得到的文件列表与引擎现在的状态相同。
+    /// 状态里各处文件的元数据：L0（新的在前），以及 L1 往下各层（或各个 tier）。
+    pub(super) fn state_metas(storage: &LsmStorage) -> (Vec<FileMeta>, Vec<Vec<FileMeta>>) {
+        let snapshot = storage.snapshot();
+        let metas_of = |ssts: &[Arc<SsTable>]| -> Vec<FileMeta> {
+            ssts.iter().map(|sst| sst.meta()).collect()
+        };
+        let l0 = metas_of(&snapshot.l0_sstables);
+        let levels = snapshot
+            .levels
+            .iter()
+            .map(|level| metas_of(level))
+            .collect();
+        (l0, levels)
+    }
+
+    /// 读出目录里的 manifest 并重放，检查得到的文件列表与引擎现在的状态相同：每个文件的
+    /// 元数据都要一样，不只是编号。
     ///
     /// L0 与 tier 的顺序要一样；分层时 manifest 不记层内的顺序，各层按编号排好再比。
-    /// 下一个编号也要一样（manifest 记的是最后一次换状态时的值，之后没有再分配）。
     pub(super) fn assert_manifest_matches_state(storage: &TestStorage) {
         let path = storage.dir().join(MANIFEST_FILE_NAME);
         let (_, records) = Manifest::recover(&path).unwrap();
         let layout = replay(&records).unwrap();
-        let (l0, mut levels) = state_ids(storage);
+        let (l0, mut levels) = state_metas(storage);
         let mut manifest_levels = layout.levels.clone();
         if storage.options.compaction.flush_to_l0() {
             for level in levels.iter_mut().chain(manifest_levels.iter_mut()) {
-                level.sort();
+                level.sort_by_key(|meta| meta.id);
             }
         }
         assert_eq!(layout.shape, shape_of(&storage.options));
@@ -3074,10 +3100,10 @@ mod tests {
         }
     }
 
-    /// 期望 `open` 返回 `Corruption`。
-    fn assert_open_corruption(result: Result<LsmStorage>) {
+    /// 期望 `open` 返回 `Corruption`，返回错误信息。
+    fn assert_open_corruption(result: Result<LsmStorage>) -> String {
         match result {
-            Err(Error::Corruption(_)) => {}
+            Err(Error::Corruption(message)) => message,
             Err(other) => panic!("应当是 Corruption，实际是 {other:?}"),
             Ok(_) => panic!("应当打不开"),
         }
@@ -3304,9 +3330,63 @@ mod tests {
         flush_pairs(&storage, &[("a", "1")]);
         let sst_name = sst_file_name(storage.snapshot().l0_sstables[0].id());
         drop(storage);
-        std::fs::remove_file(dir.path().join(sst_name)).unwrap();
+        std::fs::remove_file(dir.path().join(&sst_name)).unwrap();
+
+        let message = assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        assert!(message.contains(&sst_name), "{message}");
+    }
+
+    // 名字对、内容是另一个合法的 SST（拷错了文件）：打开时与 manifest 记的元数据对不上，
+    // 是 Corruption，错误信息里有文件名和对不上的那几项。
+    #[test]
+    fn a_replaced_sst_is_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        flush_pairs(&storage, &[("a", "1")]);
+        flush_pairs(&storage, &[("b", "2"), ("c", "2")]);
+        // L0 新的在前：[1] 是先写的那个。
+        let older = sst_file_name(storage.snapshot().l0_sstables[1].id());
+        let newer = sst_file_name(storage.snapshot().l0_sstables[0].id());
+        drop(storage);
+        std::fs::copy(dir.path().join(&newer), dir.path().join(&older)).unwrap();
+
+        let message = assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        assert!(message.contains(&older), "{message}");
+        assert!(message.contains("ID"), "{message}");
+        assert!(message.contains("最小 key"), "{message}");
+    }
+
+    // SST 自己坏了（末尾被改）：Corruption，错误信息里有文件名。
+    #[test]
+    fn a_corrupted_sst_error_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        flush_pairs(&storage, &[("a", "1")]);
+        let sst_name = sst_file_name(storage.snapshot().l0_sstables[0].id());
+        drop(storage);
+        let path = dir.path().join(&sst_name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let message = assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        assert!(message.contains(&sst_name), "{message}");
+    }
+
+    // 加文件头之前的旧 manifest（去掉文件头就是旧的样子）：打不开，文件不动。
+    #[test]
+    fn a_manifest_without_header_is_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LsmStorage::open(dir.path(), no_compaction_options()).unwrap();
+        flush_pairs(&storage, &[("a", "1")]);
+        drop(storage);
+        let path = dir.path().join(MANIFEST_FILE_NAME);
+        let without_header = std::fs::read(&path).unwrap()[crate::manifest::HEADER_SIZE..].to_vec();
+        std::fs::write(&path, &without_header).unwrap();
 
         assert_open_corruption(LsmStorage::open(dir.path(), no_compaction_options()));
+        assert_eq!(std::fs::read(&path).unwrap(), without_header);
     }
 
     // ---------- WAL ----------
@@ -3610,7 +3690,7 @@ mod tests {
 
         let edit = last_manifest_edit(&storage);
         assert_eq!(edit.flushed_memtable_id, Some(flushed_id));
-        assert_eq!(edit.added, state_ids(&storage).0);
+        assert_eq!(edit.added, state_metas(&storage).0);
         assert_eq!(wal_ids(storage.dir()), vec![current_id]);
         assert_eq!(get_str(&storage, "a"), Some("1".to_string()));
     }

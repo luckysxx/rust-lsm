@@ -53,6 +53,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes};
+use serde::{Deserialize, Serialize};
 
 use crate::block::Block;
 use crate::codec::{read_u32, take_bytes, take_u16, take_u32};
@@ -117,17 +118,23 @@ pub const MAX_SST_SIZE: usize = u32::MAX as usize;
 ///
 /// 以后不打开文件也要做的决定（合并挑哪些文件、文件与查询范围有没有交集）靠的就是它，
 /// 需要更多信息时往这里加字段。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// 在 manifest 里写成 JSON，ID 与两个 key 写成十六进制字符串（见 `serde_hex`），例如
+/// `{"id":5,"unique_id":"0123…","size":4096,"first_key":"6b31","last_key":"6b39"}`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileMeta {
     /// 文件的编号，决定文件名。
     pub id: usize,
     /// 写文件时生成的唯一 ID（属性 `lsm.unique_id`），块缓存的键用它。
+    #[serde(with = "crate::serde_hex::id128")]
     pub unique_id: u128,
     /// 文件的长度，字节。
     pub size: u64,
     /// 文件里最小的 key。
+    #[serde(with = "crate::serde_hex::bytes")]
     pub first_key: Bytes,
     /// 文件里最大的 key。
+    #[serde(with = "crate::serde_hex::bytes")]
     pub last_key: Bytes,
 }
 
